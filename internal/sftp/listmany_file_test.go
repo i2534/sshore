@@ -22,9 +22,10 @@ func TestListManySingleFilePath(t *testing.T) {
 	}
 	g := backendForTestServer(t, root)
 
-	// 远端路径恒为 POSIX 斜杠（SFTP 协议约定）：Windows 上 filepath.Join 产出反斜杠，
-	// 直接喂给 SFTP 客户端会让测试服务器按字面反斜杠找文件而 Stat 失败（CI go-windows 红）。
-	fp := filepath.ToSlash(fpLocal)
+	// 远端路径用**相对测试服务器工作目录**的 POSIX 斜杠形式（既有绿用例同约定）：
+	// 内存服务端在 Windows 上会把绝对路径（C:/…）当 POSIX 拼到工作目录后变成非法形态
+	// （见 TestGoBackendHome 注释）；绝对路径语义由真 sshd e2e 与真机验收覆盖。
+	fp := "src/a.txt"
 	res, err := g.ListMany("h", "", []string{fp})
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +43,7 @@ func TestListManySingleFilePath(t *testing.T) {
 	}
 
 	// 真缺失路径仍缺席（不得把 Stat 回退变成「什么都返回」）。
-	missing := filepath.ToSlash(filepath.Join(src, "nope.txt"))
+	missing := "src/nope.txt"
 	res2, err := g.ListMany("h", "", []string{missing})
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +53,7 @@ func TestListManySingleFilePath(t *testing.T) {
 	}
 
 	// 目录语义回归守卫：ReadDir 成功路径逐字不变。
-	srcRemote := filepath.ToSlash(src)
+	srcRemote := "src"
 	res3, err := g.ListMany("h", "", []string{srcRemote})
 	if err != nil {
 		t.Fatal(err)
