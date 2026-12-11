@@ -150,6 +150,39 @@ func TestSyncE2E(t *testing.T) {
 			t.Fatalf("内部临时文件内容被当业务文件同步了: %s", e.Name())
 		}
 	}
+	// 单文件规则回归（2026-12-11 真机报告）：gosftp 的 ListMany 曾对文件路径只做
+	// ReadDir（OPENDIR 对文件必败）并当「缺席」⇒ 单文件规则恒报「远端源文件缺失」。
+	// 这里走真后端 + 真 sshd：单文件规则必须能把源文件下载落地（batch/gosftp 双迭代）。
+	fileRemote := filepath.Join(syncRemote, "single.md")
+	const fileContent = "single-file-e2e"
+	if err := os.WriteFile(fileRemote, []byte(fileContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileLocal := t.TempDir()
+	fileRule := config.SyncRule{
+		ID: "e2e-file", Host: host, Kind: "file", RemotePath: fileRemote,
+		LocalPath: fileLocal, PollIntervalS: 1, ForcePoll: true, Enabled: true,
+	}
+	fileRule.Normalize()
+	if err := c.Start(fileRule); err != nil {
+		t.Fatalf("单文件规则 start: %v", err)
+	}
+	defer c.Stop(fileRule.ID)
+	fileTarget := filepath.Join(fileLocal, "single.md")
+	fileDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(fileDeadline) {
+		if b, err := os.ReadFile(fileTarget); err == nil && string(b) == fileContent {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if b, err := os.ReadFile(fileTarget); err != nil || string(b) != fileContent {
+		t.Fatalf("单文件规则 15s 内未同步源文件（ListMany 文件路径契约）: err=%v content=%q stats=%+v",
+			err, b, c.Stats()[fileRule.ID])
+	}
+	if st := c.Stats()[fileRule.ID]; st.SourceMissing {
+		t.Fatalf("源文件存在却判缺失: stats=%+v", st)
+	}
 	t.Logf("sync e2e 通过：app.conf=%q 已落地，远端内部临时文件被忽略", appConf)
 }
 

@@ -330,7 +330,15 @@ func (g *GoBackend) ListMany(host, user string, paths []string) (map[string][]It
 	for _, p := range paths {
 		infos, err := s.Conn.ReadDirContext(context.Background(), p)
 		if err != nil {
-			continue // 缺席 = 未知
+			// 单文件路径：OPENDIR 对文件必败（ENOTDIR），但文件本身可能存在——
+			// 单文件同步规则（alignFile）依赖 ListMany 返回文件自身的元信息。
+			// 回退 Stat：成功且非目录 ⇒ 单条条目；Stat 也失败才保持「缺席 = 未知」。
+			// 目录的 ReadDir 失败（如无权限）不走此分支：Stat 成功但 IsDir ⇒ 跳过，
+			// 既有「缺席」语义逐字不变（2026-12-11 真机报告：单文件规则恒报缺失）。
+			if fi, serr := s.Conn.Stat(p); serr == nil && !fi.IsDir() {
+				res[p] = []Item{itemFrom(fi.Name(), fi.Size(), false, fi.Mode(), fi.ModTime())}
+			}
+			continue
 		}
 		items := make([]Item, 0, len(infos))
 		for _, fi := range infos {
