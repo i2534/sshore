@@ -16,12 +16,15 @@ func TestListManySingleFilePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	const content = "single-file-payload"
-	fp := filepath.Join(src, "a.txt")
-	if err := os.WriteFile(fp, []byte(content), 0o600); err != nil {
+	fpLocal := filepath.Join(src, "a.txt")
+	if err := os.WriteFile(fpLocal, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	g := backendForTestServer(t, root)
 
+	// 远端路径恒为 POSIX 斜杠（SFTP 协议约定）：Windows 上 filepath.Join 产出反斜杠，
+	// 直接喂给 SFTP 客户端会让测试服务器按字面反斜杠找文件而 Stat 失败（CI go-windows 红）。
+	fp := filepath.ToSlash(fpLocal)
 	res, err := g.ListMany("h", "", []string{fp})
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +42,7 @@ func TestListManySingleFilePath(t *testing.T) {
 	}
 
 	// 真缺失路径仍缺席（不得把 Stat 回退变成「什么都返回」）。
-	missing := filepath.Join(src, "nope.txt")
+	missing := filepath.ToSlash(filepath.Join(src, "nope.txt"))
 	res2, err := g.ListMany("h", "", []string{missing})
 	if err != nil {
 		t.Fatal(err)
@@ -49,11 +52,12 @@ func TestListManySingleFilePath(t *testing.T) {
 	}
 
 	// 目录语义回归守卫：ReadDir 成功路径逐字不变。
-	res3, err := g.ListMany("h", "", []string{src})
+	srcRemote := filepath.ToSlash(src)
+	res3, err := g.ListMany("h", "", []string{srcRemote})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res3[src]) != 1 || res3[src][0].Name != "a.txt" {
-		t.Fatalf("目录列表回归: %+v", res3[src])
+	if len(res3[srcRemote]) != 1 || res3[srcRemote][0].Name != "a.txt" {
+		t.Fatalf("目录列表回归: %+v", res3[srcRemote])
 	}
 }
