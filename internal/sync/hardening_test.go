@@ -654,15 +654,19 @@ func TestTildeRuleResolvesHomeAndFingerprintsResolvedRoot(t *testing.T) {
 
 	// 状态文件指纹必须记录解析后的绝对根 /home/me/conf。
 	fp := Fingerprint{Host: "h", Kind: "dir", RemoteRoot: "/home/me/conf", LocalRoot: local, MaxDepth: 0, Excludes: rule.Excludes}
-	st := NewStateStore(filepath.Join(stateDir, "sync-"+rule.ID+".json"), fp)
-	if err := st.Load(); err != nil {
-		t.Fatal(err)
-	}
-	st.With(func(d *StateFile) {
-		if d.Entries["a.txt"] == nil || !d.Entries["a.txt"].HasLocal {
-			t.Fatalf("解析后的绝对根指纹下应保留基线，得到 %+v", d.Entries)
+	// 文件落盘成功与状态 Flush 完成是两个独立步骤（Windows/慢盘上尤其明显），
+	// 轮询等待状态文件包含基线，避免在 Flush 完成前读到上一版空状态而误判。
+	waitFor(t, 5*time.Second, func() bool {
+		st := NewStateStore(filepath.Join(stateDir, "sync-"+rule.ID+".json"), fp)
+		if err := st.Load(); err != nil {
+			return false
 		}
-	})
+		ok := false
+		st.With(func(d *StateFile) {
+			ok = d.Entries["a.txt"] != nil && d.Entries["a.txt"].HasLocal
+		})
+		return ok
+	}, "解析后的绝对根指纹下应保留基线")
 	if rule.RemotePath != "~/conf" {
 		t.Fatalf("配置中的 RemotePath 不得被运行期解析改写: %q", rule.RemotePath)
 	}

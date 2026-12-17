@@ -231,8 +231,16 @@ func TestCopyWithReportSkipsNestedSymlinks(t *testing.T) {
 	if len(rep.SkippedSymlinks) != 2 {
 		t.Fatalf("必须准确报告 2 个跳过的嵌套链接，got %v", rep.SkippedSymlinks)
 	}
+	// 报告记录的是解析后的真实源树路径（Windows 下 TempDir 可能是短路径或与
+	// GetFinalPathNameByHandle 返回的大小写/展开形式不同），比较前先解析同一基准。
+	srcReal, rerr := ResolveRealPath(src)
+	if rerr != nil {
+		t.Fatalf("ResolveRealPath(src): %v", rerr)
+	}
 	for _, p := range rep.SkippedSymlinks {
-		if !strings.HasPrefix(p, src+string(filepath.Separator)) {
+		rel, rerr := filepath.Rel(srcReal, p)
+		isInside := rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+		if !isInside {
 			t.Fatalf("SkippedSymlinks 应记录源树内真实路径，got %q", p)
 		}
 	}
