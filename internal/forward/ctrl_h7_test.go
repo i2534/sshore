@@ -14,7 +14,10 @@ import (
 // spawnAlive 不依赖 *testing.T 的存活进程（供并发 startFunc 使用，避免在
 // 非测试 goroutine 里调 t.Fatalf）。
 func spawnAlive() (*osutil.Process, error) {
-	name, args := "sh", []string{"-c", "sleep 30"}
+	// 用 exec 让 sh 直接替换成 sleep：否则 dash 可能先 fork 子进程，Stop 杀掉
+	// sh 后 sleep 仍持有继承的 stdout/stderr 管道，p.Wait() 会等到 sleep 结束，
+	// 在 -race/慢调度下表现为「Stop 后 3 秒未回收」的假失败。
+	name, args := "sh", []string{"-c", "exec sleep 30"}
 	if runtime.GOOS == "windows" {
 		name, args = "ping", []string{"-n", "31", "127.0.0.1"}
 	}
