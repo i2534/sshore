@@ -262,10 +262,16 @@ internal/sftp/
 - **代价**：传输期间两份空间；退化路径下目标短暂改名（§8）。
 - **递归目录**：逐文件同一套机制；目录本身按 D11 合并语义创建。
 
-### D16 目录枚举：超阈值降级 + 字段闭环
+### D16 目录枚举：软阈值降级 + 硬上限 + 字段闭环（2026-12-17 修订，H1）
 
-- 文件数 > **20000** 或耗时 > **5s** ⇒ 放弃枚举，转 `Total=-1 && FilesTotal=-1 && Phase="transfer"`（§7 渲染 `filesTotal<0` 的"已完成 N 个文件"）。
-- 「5s」的语义 = 停止发起下一批（单批由 `ReadDirContext` 的 deadline 中断）；**只放弃枚举、不关会话**（`ReadDirContext` 可被 ctx 取消，是库唯一 ctx 感知 API，与「取消传输要靠关会话」区分开 —— 三审 R9）；常量为具名常量便于调整。
+> 修订原因：原设计在触达软阈值时直接停止枚举并只传已枚举子集，会静默少传文件却返回成功（H1）。现改为「软阈值只降分母、不停止枚举；硬上限明确报错」。
+
+- **软阈值（只降级分母）**：文件数 > **20000** 或耗时 > **5s** ⇒ 置 `degraded=true`，进度转 `Total=-1 && FilesTotal=-1 && Phase="transfer"`（§7 渲染 `filesTotal<0` 的"已完成 N 个文件"），但**继续完整枚举**远端/本地目录树；枚举完成后仍按完整清单传输全部文件与子目录（含空目录），末帧 `Done/FilesDone` 为完整累计值。绝不再因阈值提前 `return`/返回 `fs.SkipAll` 丢弃未枚举条目。
+- **硬上限（明确报错）**：枚举条目总数（文件 + 子目录）超过 `scanHardMaxEntries`（初始 **200000**，可调）⇒ 返回明确 `*TransferError`（说明硬上限与已枚举条数）并中止整项传输；扫描先于任何落盘，因此**不创建目标目录、不产生 .part**。
+- **单批超时与错误**：每次 `ReadDirContext` 使用**独立**的 `scanBatchTimeout`（初始 30s），不再与 5s 软阈值绑定；单批超时或 `ReadDir` 失败一律作为错误返回（绝不静默降级成"成功但少传"）。扫描相取消除外（ctx 取消只放弃枚举、不关会话，`ReadDirContext` 是库唯一 ctx 感知 API —— 三审 R9）。
+- **符号链接（H9）**：`scanTree` 对 readdir 读到的符号链接调用 `Conn.Stat` 跟随探测：目标是目录则跳过（不入 `files`/`subdirs`、不递归），目标是常规文件则按**真实大小**入 `files`；Stat 失败按错误上报。上传方向 `scanLocalTree` 对称：目录软链/Windows junction 不递归，文件软链跟随。
+- **内部临时目录**：名字含 `PartMarker` 的目录命中时整棵 `fs.SkipDir`，绝不递归进其子项。
+- 常量为具名常量/变量（`scanMaxFiles`、`scanMaxElapsed`、`scanHardMaxEntries`、`scanBatchTimeout`）便于按实测调整。
 
 ### D17 进度 UI 范围
 
@@ -318,7 +324,7 @@ type Progress struct {
     Done       int64  // 已传字节
     Total      int64  // 总字节；<0 未知
     FilesDone  int
-    FilesTotal int    // <0 未知（含"枚举被放弃"）
+    FilesTotal int    // <0 未知（软阈值降级：枚举仍完整，只放弃分母；或扫描失败时未知）
     Phase      string // "scan" | "transfer"
     PartPath   string // 临时文件路径（本地或远端，按 direction）
 }
@@ -414,7 +420,7 @@ type Backend interface {
 
 0. **决策→验证落点矩阵**（三审 M4/M5 要求闭合）：D1→§9.4/§10.1；D2→§9.1/§9.2；D3→§9.1/§9.2(设置页回归)/§10.2；D4→§9.1(raw-pipe)；D5→§9.1(ModTime)；D6→§9.2(参数基准/rename 覆盖)；D7→§9.2(单调/终值/末帧)；D8→§9.2(扫描相取消)；D9→§9.2(取消四断言+幂等)；D10→§9.1/§9.2(双向续传/去重/旧会话关闭)；D11→§9.2/R3；D12→§9.1(错误映射+stderr 合并)；D13→§9.2；D14→§9.2(崩溃清理+优雅退出清理+无残留进程)；D15→§9.1/§9.2(提交前置/backup-swap 回滚)；D16→§9.1(阈值降级)；D17→§9.3；D18→§9.1/§9.2/§9.3。
 
-1. **Go 单测（无网络）**：进度聚合与 percent/ETA、`.part` 命名与提交前置条件（`done==total`）、双向续传决策（含「源被改动 → 整份重传」「part==total → 直接提交」）、`ModTime` 格式化（含缺失/0）、错误映射、门面 legacy/新面委派、后端选择（env > config > 默认；非法值回退）、会话池状态机与并发/容量规则（传输并发 1、idle 复用与上限 2）、**临时名长度退化（NAME_MAX）**、**raw-pipe 原语**（二进制往返 + `Wait/Kill/Signal` —— 现有 `runner_test` 只覆盖行扫描的 `StartStream`）、**D16 阈值降级**（>2 万文件或 >5s ⇒ `Total=-1 && FilesTotal=-1 && Phase=transfer`）、**backup-swap 回滚**（注入提交失败后目标内容不变）、**截断源单测**（注入中途截断的 reader：`ReadFrom` 对 `io.EOF/ErrUnexpectedEOF` 返回 `(n, nil)`（client.go:2087-2091）⇒ `done != total` 时必须拒绝提交 —— 三审 R13 指出这是唯一防线）、**stderr 合并**（管道错误与独立读取的 `ssh` stderr 都要出现在最终文案）、门面双面命名（legacy 四参 vs `TransferGet/TransferPut`）。
+1. **Go 单测（无网络）**：进度聚合与 percent/ETA、`.part` 命名与提交前置条件（`done==total`）、双向续传决策（含「源被改动 → 整份重传」「part==total → 直接提交」）、`ModTime` 格式化（含缺失/0）、错误映射、门面 legacy/新面委派、后端选择（env > config > 默认；非法值回退）、会话池状态机与并发/容量规则（传输并发 1、idle 复用与上限 2）、**临时名长度退化（NAME_MAX）**、**raw-pipe 原语**（二进制往返 + `Wait/Kill/Signal` —— 现有 `runner_test` 只覆盖行扫描的 `StartStream`）、**D16 阈值降级**（>2 万文件或 >5s ⇒ 只置 `Total=-1 && FilesTotal=-1 && Phase=transfer` 并继续完整枚举/传输；硬上限 20 万条目 ⇒ 明确 `*TransferError` 且不落盘；单批 ReadDir 超时/失败 ⇒ 报错）、**backup-swap 回滚**（注入提交失败后目标内容不变）、**截断源单测**（注入中途截断的 reader：`ReadFrom` 对 `io.EOF/ErrUnexpectedEOF` 返回 `(n, nil)`（client.go:2087-2091）⇒ `done != total` 时必须拒绝提交 —— 三审 R13 指出这是唯一防线）、**stderr 合并**（管道错误与独立读取的 `ssh` stderr 都要出现在最终文案）、门面双面命名（legacy 四参 vs `TransferGet/TransferPut`）。
 2. **e2e（临时 sshd）**：沿用 `e2e/test_local.sh`（它已启 `Subsystem sftp internal-sftp` 并导出 `SSHORE_E2E_HOST/REMOTE`）与 `internal/sync/e2e_test.go` 的 skip 约定（**`exec.LookPath("sftp")` 在 :28**，要改成 `ssh` —— 评审 B 的行号更正）：
    - 单文件往返 sha256、递归树、参数基准（D6）；
    - 进度回调单调递增、终值 == total、**末帧必达**；
@@ -483,7 +489,7 @@ type Backend interface {
 |---|---|---|
 | 1 | 落盘方式 | 临时名 + 原子改名（D15） |
 | 2 | 取消语义 | 取消整批；`.part` 保留；不自动重试（D9/D10） |
-| 3 | 目录进度 | 先枚举，超阈值（2 万文件 / 5s）降级为不定进度（D16） |
+| 3 | 目录进度 | 先枚举，超软阈值（2 万文件 / 5s）只降级为不定进度、仍完整传输全部条目；硬上限（20 万条目）明确报错（D16，2026-12-17 修订） |
 | 4 | 续传范围 | **下载 + 上传都做**；仅同一次运行内（D10） |
 | 5 | 开关形式与寿命 | 配置项 `[app] sftp_transport` + 环境变量（env 优先）；batch 后端 v0.8 删除（D3） |
 | 6 | 进度 UI | 进度条 + 百分比 + 速度 + ETA；不做批量总体进度条（D17） |
@@ -515,7 +521,7 @@ type Backend interface {
 | b | 临时名长度阈值 | **200 字节**；超限用同目录短名（`.sshore-sftppart-<id8>-<rand>` / `.sshore-sftppart-bak-<rand>`） | 避免 `ENAMETOOLONG`；归属靠传输表的 `PartPath` |
 | c | 临时文件匹配语义 | **中缀 `strings.Contains/`前端的 `includes`**（不是 glob 前缀、不是 `startsWith('.')`） | 名字形如 `<name>.sshore-sftppart-…`，不在行首 |
 | d | 传输并发 | **1**（FIFO 排队），不做并行 | 与 §3.2 非目标一致；避免 N 会话与磁盘争抢 |
-| e | 目录枚举阈值 | **20000 文件 / 5s** | 小中目录拿到准确分母；超大目录降级为不定进度（实现期若实测不合适，改这里并同步 D16） |
+| e | 目录枚举阈值 | 软阈值 **20000 文件 / 5s**（只降分母、继续完整枚举）；硬上限 **200000 条目**（明确报错、不落盘） | 小中目录拿到准确分母；超大目录降级为不定进度但绝不丢文件；超出硬上限失败而非静默不完整复制（2026-12-17 修订，见 D16） |
 | f | 构造函数命名 | `NewCtrl` = 门面；`NewBatchBackend` = 旧实现；包内 36 处测试构造机械替换 | 三审 R2：否则阶段 2 到不了「`make ci` 全绿」 |
 | g | raw-pipe 原语 | 返回 `stdin/stdout/stderr` 三路裸管道 + `Wait/Kill/Signal`，stderr 默认后台 drain | 三审 R3：不读 stderr 会让 `ssh` 因 64KB 管道写满而假死 |
 | h | 提交中断恢复 | `journal`（`target/bak/part` 三元组）写在状态目录，启动/下次连接时恢复 | 三审 R4：会话在两次 `Rename` 之间断开时，光靠「失败则回滚」不可执行 |

@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -119,7 +118,7 @@ func TestApplyRejectsTamperedPendingSidecar(t *testing.T) {
 	svc := New(Options{
 		Goos: "linux", Goarch: "amd64", Version: "v0.6.0", ExePath: exe,
 		Acquire: func(string) (func(), error) { return func() {}, nil },
-		Launch:  func(string, string, []string, []string) error { launched = true; return nil },
+		Launch:  func(string, string, []string, []string) (int, error) { launched = true; return 4242, nil },
 		Config:  func() Settings { return Settings{} },
 		Emit:    func(string, any) {},
 	})
@@ -217,8 +216,9 @@ func TestDownloadSuccessWritesPendingSidecarAndNoResidue(t *testing.T) {
 			}
 		}
 	})
+	base := t.TempDir()
+	svc.tempBase = base
 
-	_ = os.Remove(partPath())
 	if _, err := svc.Check(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +253,7 @@ func TestDownloadSuccessWritesPendingSidecarAndNoResidue(t *testing.T) {
 	if want := sha256Hex(body); m[filepath.Base(plan.Pending)] != want {
 		t.Fatalf("sidecar 哈希不符: got %q want %q", m[filepath.Base(plan.Pending)], want)
 	}
-	waitGone(t, partPath(), 3*time.Second)
+	waitDirEmpty(t, base, 3*time.Second)
 	if names := strings.Join(dirEntries(t, dir), ","); names != "sshore,sshore.v0.7.0,sshore.v0.7.0.sha256" {
 		t.Fatalf("ExeDir 残留不符: %s", names)
 	}
@@ -276,7 +276,8 @@ func TestDownloadVerifyFailureLeavesProgramDirClean(t *testing.T) {
 		o.Doer = srv.Client()
 		o.Config = func() Settings { return Settings{Source: srv.URL} }
 	})
-	_ = os.Remove(partPath())
+	base := t.TempDir()
+	svc.tempBase = base
 	if _, err := svc.Check(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +296,7 @@ func TestDownloadVerifyFailureLeavesProgramDirClean(t *testing.T) {
 	if names := strings.Join(dirEntries(t, dir), ","); names != "sshore" {
 		t.Fatalf("校验失败后程序目录必须零残留: %s", names)
 	}
-	waitGone(t, partPath(), 3*time.Second)
+	waitDirEmpty(t, base, 3*time.Second)
 }
 
 // TestDownloadFailsWhenFreeSpaceBelowAssetSize 钉死 spec §7.3.2：可用空间需 ≥
@@ -392,19 +393,20 @@ func TestDownloadCancelReturnsAvailableAndRemovesPart(t *testing.T) {
 		o.Doer = srv.Client()
 		o.Config = func() Settings { return Settings{Source: srv.URL} }
 	})
-	_ = os.Remove(partPath())
+	base := t.TempDir()
+	svc.tempBase = base
 	if _, err := svc.Check(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.StartDownload(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	waitExists(t, partPath(), 5*time.Second)
+	waitPartExists(t, base, 5*time.Second)
 	if !svc.CancelDownload() {
 		t.Fatal("CancelDownload 应返回 true（在飞下载）")
 	}
 	waitState(t, svc, StateAvailable, 5*time.Second)
-	waitGone(t, partPath(), 3*time.Second)
+	waitDirEmpty(t, base, 3*time.Second)
 	if got := svc.Info().Progress; got != 0 {
 		t.Fatalf("取消后进度必须清零, got %d", got)
 	}
@@ -514,9 +516,31 @@ func flipHex(h string) string {
 	return string(b)
 }
 
-// partPath 与 download 的实现同名同算法（同进程内可确定复现）。
-func partPath() string {
-	return filepath.Join(os.TempDir(), fmt.Sprintf("sshore-update-%d.part", os.Getpid()))
+// waitPartExists 等待服务在 base 下创建私有临时目录并开始写 archive.part。
+func waitPartExists(t *testing.T, base string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if matches, _ := filepath.Glob(filepath.Join(base, "sshore-update-*", "archive.part")); len(matches) > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("下载临时文件未出现")
+}
+
+// waitDirEmpty 等待 base 下的私有临时目录被清理干净（无 .part 残留）。
+func waitDirEmpty(t *testing.T, base string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		ents, err := os.ReadDir(base)
+		if err == nil && len(ents) == 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("临时目录未清理干净: %v", dirEntries(t, base))
 }
 
 func dirEntries(t *testing.T, dir string) []string {

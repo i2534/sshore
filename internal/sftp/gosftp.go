@@ -17,6 +17,7 @@ import (
 	"github.com/pkg/sftp"
 
 	"sshore/internal/forward"
+	"sshore/internal/localfs"
 	"sshore/internal/osutil"
 )
 
@@ -175,7 +176,11 @@ func (g *GoBackend) clearConnected(host string) {
 }
 
 // sftpDialArgs 构造 ssh 的参数（纯函数，便于单测逐字钉顺序）。
+// 非法 host（如以 - 开头的 alias）返回 nil：dial 在调用前还会显式校验并返回错误。
 func sftpDialArgs(host, user string) []string {
+	if validateHostAlias(host) != nil {
+		return nil
+	}
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "IdentitiesOnly=yes",
@@ -196,6 +201,9 @@ func sftpDialArgs(host, user string) []string {
 // dial 起 ssh -s sftp，把 stdin/stdout 交给 NewClientPipe。
 // stderr 由 osutil.StartPipes 后台 drain，错误上报读 PipedProcess.StderrText()。
 func (g *GoBackend) dial(host, user string) (*Session, error) {
+	if err := validateHostAlias(host); err != nil {
+		return nil, err
+	}
 	pp, err := startSFTPPipes("ssh", sftpDialArgs(host, user)...)
 	if err != nil {
 		return nil, err
@@ -220,6 +228,9 @@ func (g *GoBackend) dial(host, user string) (*Session, error) {
 
 // Capabilities 通过会话池真实建一次会话，探测远端 posix-rename 扩展。
 func (g *GoBackend) Capabilities(host, user string) (bool, error) {
+	if err := validateHostAlias(host); err != nil {
+		return false, err
+	}
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return false, err
@@ -275,6 +286,9 @@ func itemFrom(name string, size int64, isDir bool, mode os.FileMode, mtime time.
 }
 
 func (g *GoBackend) Home(host, user string) (string, error) {
+	if err := validateHostAlias(host); err != nil {
+		return "", err
+	}
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return "", err
@@ -287,6 +301,9 @@ func (g *GoBackend) Home(host, user string) (string, error) {
 }
 
 func (g *GoBackend) List(host, user, path string) ([]Item, error) {
+	if err := validateHostAlias(host); err != nil {
+		return nil, err
+	}
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return nil, err
@@ -316,6 +333,9 @@ func (g *GoBackend) List(host, user, path string) ([]Item, error) {
 // ListMany：失败目录**缺席**于返回 map（绝不返回空切片）—— Search 与 sync 都依赖这条契约，
 // 一旦把「列不出来」当成「空目录」，sync 的删除闸门会误删本地文件。
 func (g *GoBackend) ListMany(host, user string, paths []string) (map[string][]Item, error) {
+	if err := validateHostAlias(host); err != nil {
+		return nil, err
+	}
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return nil, err
@@ -366,6 +386,21 @@ func (g *GoBackend) ListMany(host, user string, paths []string) (map[string][]It
 // 取消由调用方关会话完成（库无逐请求 ctx，spec §2.3）：关会话会让 copyStream 立刻返回错误，
 // 此时 .part 及其已落盘字节保留，reuse=false 走会话关闭路径。
 func (g *GoBackend) Get(req TransferRequest, report func(Progress)) error {
+	if err := validateHostAlias(req.Host); err != nil {
+		return &TransferError{Op: "sftp get", Host: req.Host, Path: req.Remote, Err: err}
+	}
+	// M2：调用方传入的 PartPath 必须是本目标的内部 .part（同目录 + 匹配 basename + 含
+	// PartMarker），否则拒绝 —— 防止任意路径被当成 .part 打开/改名/续写。
+	if req.PartPath != "" {
+		if verr := validatePartPathForTarget(req.PartPath, req.Local, false); verr != nil {
+			return &TransferError{Op: "sftp get", Host: req.Host, Path: req.PartPath, Err: verr}
+		}
+	}
+	// M2：Resume=true 但没有锚点（PartPath 为空）时不存在可续的 .part，按全新下载处理，
+	// 不信任调用方可能残留的 ResumeOffset（否则可能无锚点地 Seek 续写）。
+	if !req.Resume || req.PartPath == "" {
+		req.Resume, req.ResumeOffset = false, 0
+	}
 	// Task 11 去重：同一 (host, 方向, 目标) 只允许一条在飞传输。放在取会话之前 ——
 	// 重复触发必须立刻被拒，而不是排队等额度（排队会让「同目标并发」变成隐式串行）。
 	release, err := g.acquireInflight(req.Host, req.User, string(DirDownload), req.Local, req.ID)
@@ -507,6 +542,58 @@ func (g *GoBackend) Get(req TransferRequest, report func(Progress)) error {
 	return nil
 }
 
+// checkLocalTreeLinks 在 GetTree 任何 MkdirAll 之前检查本地根以下已存在分量/目标文件
+// 是否为符号链接/联接点（H4）：若是则 fail-fast，绝不跟随链接写到根外或形成递归。
+// 按路径前缀缓存「已确认存在且非链接 / 不存在」结果，避免逐文件重复 Lstat 整条路径；
+// 根路径自身不在此检查（允许作为合法祖先链接，由调用方选定的落点）。
+func checkLocalTreeLinks(root string, subdirs []string, files []treeFile) error {
+	const (
+		stateExists = 1
+		stateAbsent = 2
+	)
+	cache := map[string]int{}
+	root = filepath.Clean(root)
+	check := func(rel string) error {
+		if rel == "" || rel == "." {
+			return nil
+		}
+		cur := root
+		for _, comp := range strings.Split(rel, "/") {
+			cur = filepath.Join(cur, filepath.FromSlash(comp))
+			if st, ok := cache[cur]; ok {
+				if st == stateAbsent {
+					return nil
+				}
+				continue
+			}
+			info, lerr := os.Lstat(cur)
+			if lerr != nil {
+				if os.IsNotExist(lerr) {
+					cache[cur] = stateAbsent
+					return nil
+				}
+				return lerr
+			}
+			if localfs.IsLinkLikeMode(info.Mode()) {
+				return fmt.Errorf("本地目标路径 %s 是符号链接/联接点，拒绝写入", cur)
+			}
+			cache[cur] = stateExists
+		}
+		return nil
+	}
+	for _, d := range subdirs {
+		if err := check(d); err != nil {
+			return err
+		}
+	}
+	for _, f := range files {
+		if err := check(f.rel); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GetTree 下载远端目录树（D8/D11/D16）：先枚举（scanTree）、再逐文件走单文件的
 // .part + 本地 rename 提交（copyFileToLocal）。目录项**只重试、不续传**（P3.1）：
 // 树内多锚点无法用单值 PartPath 表达，因此 req.Resume/req.PartPath 一律忽略。
@@ -516,6 +603,9 @@ func (g *GoBackend) Get(req TransferRequest, report func(Progress)) error {
 // 循环随即带着错误退出 —— 已提交的文件保留，失败项的 .part 保留作续传/重试锚点。
 func (g *GoBackend) GetTree(req TransferRequest, report func(Progress)) error {
 	const op = "sftp get -r"
+	if err := validateHostAlias(req.Host); err != nil {
+		return &TransferError{Op: op, Host: req.Host, Path: req.Remote, Err: err}
+	}
 	if req.Remote == "" || req.Local == "" {
 		return &TransferError{Op: op, Host: req.Host, Path: req.Remote, Err: errors.New("目录传输缺少远端或本地路径")}
 	}
@@ -561,7 +651,10 @@ func (g *GoBackend) GetTree(req TransferRequest, report func(Progress)) error {
 	files, subdirs, degraded, serr := scanTree(ctx, s, req.Remote, time.Now())
 	if serr != nil {
 		var remoteMsg string
-		if isRemoteError(serr) {
+		var hl *scanHardLimitError
+		// 硬上限是本地算法约束，不是远端失败：绝不能因 ssh stderr 有警告噪音而把
+		// 「超过硬上限」的明确错误盖成远端原文（TransferError.Error 优先 RemoteMsg）。
+		if isRemoteError(serr) && !errors.As(serr, &hl) {
 			remoteMsg = s.Proc.StderrText()
 		}
 		return fail(&TransferError{Op: op, Host: req.Host, Path: req.Remote, Err: serr, RemoteMsg: remoteMsg})
@@ -582,9 +675,14 @@ func (g *GoBackend) GetTree(req TransferRequest, report func(Progress)) error {
 				Err: fmt.Errorf("拒绝下载危险远端路径 %q: %w", f.rel, verr)})
 		}
 	}
+	// H4：在任何本地 MkdirAll 之前检查本地根以下已存在分量/目标是否为符号链接/联接点。
+	// 若是则整项 fail-fast，绝不跟随链接写到根外或形成递归；此时尚未创建任何目录/文件。
+	if lerr := checkLocalTreeLinks(req.Local, subdirs, files); lerr != nil {
+		return fail(&TransferError{Op: op, Host: req.Host, Path: req.Local, Err: lerr})
+	}
 	total, filesTotal := int64(0), len(files)
 	if degraded {
-		// D16：放弃枚举 ⇒ 分母未知（-1），但传输继续、Done/FilesDone 继续真实累加。
+		// D16：软阈值只让分母未知（-1），传输仍按完整枚举清单继续、Done/FilesDone 真实累加。
 		total, filesTotal = -1, -1
 	} else {
 		for _, f := range files {
@@ -670,6 +768,20 @@ func (g *GoBackend) GetTree(req TransferRequest, report func(Progress)) error {
 // （**严禁 O_TRUNC**）并 Seek(offset)，**本地源也必须 Seek 到同一 offset** ——
 // 只 Seek 远端而本地从 0 读，会把源的第 0 字节写到远端 offset 处，拼出损坏文件。
 func (g *GoBackend) Put(req TransferRequest, report func(Progress)) error {
+	if err := validateHostAlias(req.Host); err != nil {
+		return &TransferError{Op: "sftp put", Host: req.Host, Path: req.Remote, Err: err}
+	}
+	// M2：远端 PartPath 必须是本目标的内部 .part（同目录 + 匹配 basename + 含 PartMarker）。
+	if req.PartPath != "" {
+		if verr := validatePartPathForTarget(req.PartPath, req.Remote, true); verr != nil {
+			return &TransferError{Op: "sftp put", Host: req.Host, Path: req.PartPath, Err: verr}
+		}
+	}
+	// M2：Resume=true 且 PartPath=="" 时没有可续锚点；旧实现仍以不带 O_CREATE 的
+	// OpenFile(part) 打开必报 ENOENT。这里明确降级为全新上传（带 O_CREATE|O_TRUNC）。
+	if !req.Resume || req.PartPath == "" {
+		req.Resume, req.ResumeOffset = false, 0
+	}
 	// Task 11 去重：与 Get 对称，键里的目标是远端目标路径。
 	release, err := g.acquireInflight(req.Host, req.User, string(DirUpload), req.Remote, req.ID)
 	if err != nil {
@@ -1002,7 +1114,7 @@ func commitRemote(s *Session, hasPosix bool, part, target string, j *swapJournal
 			// I4：非 ENOENT（权限/被占用）必须上报，绝不当作「目标不存在」直接提交 ——
 			// 那会把失败当成功，还会绕过 journal。target 没被动，清掉已无意义的 intent。
 			if j != nil {
-				if derr := j.Done(s.Host, s.User, target); derr != nil {
+				if derr := j.Done(s.Host, s.User, target, bak, part); derr != nil {
 					warn("清理 swap journal 条目失败（目标改名失败时）: %v", derr)
 				}
 			}
@@ -1010,7 +1122,7 @@ func commitRemote(s *Session, hasPosix bool, part, target string, j *swapJournal
 		}
 		// 目标原本不存在：无旧内容可丢，直接提交；intent 已无意义，先清（清不掉只 warn）。
 		if j != nil {
-			if derr := j.Done(s.Host, s.User, target); derr != nil {
+			if derr := j.Done(s.Host, s.User, target, bak, part); derr != nil {
 				warn("清理 swap journal 条目失败（目标本不存在时）: %v", derr)
 			}
 		}
@@ -1024,7 +1136,7 @@ func commitRemote(s *Session, hasPosix bool, part, target string, j *swapJournal
 				err, bak, target, rbErr)
 		}
 		if j != nil {
-			if derr := j.Done(s.Host, s.User, target); derr != nil {
+			if derr := j.Done(s.Host, s.User, target, bak, part); derr != nil {
 				return fmt.Errorf("%w（回滚成功但清理 journal 失败，条目保留）: %v", err, derr)
 			}
 		}
@@ -1032,7 +1144,7 @@ func commitRemote(s *Session, hasPosix bool, part, target string, j *swapJournal
 	}
 	// 4) 提交成功：清理失败只 warn（见函数头错误策略）。
 	if j != nil {
-		if err := j.Done(s.Host, s.User, target); err != nil {
+		if err := j.Done(s.Host, s.User, target, bak, part); err != nil {
 			warn("提交成功但清理 swap journal 条目失败: %v", err)
 		}
 	}
@@ -1058,6 +1170,9 @@ func commitRemote(s *Session, hasPosix bool, part, target string, j *swapJournal
 // 目录项只重试不续传（P3.1），req.Resume/req.PartPath 一律忽略。
 func (g *GoBackend) PutTree(req TransferRequest, report func(Progress)) error {
 	const op = "sftp put -r"
+	if err := validateHostAlias(req.Host); err != nil {
+		return &TransferError{Op: op, Host: req.Host, Path: req.Remote, Err: err}
+	}
 	if req.Remote == "" || req.Local == "" {
 		return &TransferError{Op: op, Path: req.Local, Err: errors.New("目录传输缺少远端或本地路径")}
 	}
@@ -1118,9 +1233,9 @@ func (g *GoBackend) PutTree(req TransferRequest, report func(Progress)) error {
 		return err
 	}
 
-	// D16：枚举阈值在本地遍历**过程中**评估（不是走完整棵树再判）—— 命中即停止枚举
-	// （停止发现后续条目，与下载方向「停止发起下一批」同义），返回已枚举到的子集并降级。
-	// D8：先发 scan 相首帧（「准备中…」），再开始本地枚举。与 GetTree 对称。
+	// H1/D16 修订：软阈值在本地遍历**过程中**评估，命中后只把分母标记为未知（degraded），
+	// **继续完整枚举并传输全量文件/目录**；条目超过硬上限/ReadDir 失败则明确报错，
+	// 不创建目标目录/.part。D8：先发 scan 相首帧（「准备中…」），再开始本地枚举。
 	tp.scan()
 	scanStart := time.Now()
 	files, subdirs, total, degraded, werr := scanLocalTree(ctx, req.Local, scanStart)
@@ -1129,7 +1244,8 @@ func (g *GoBackend) PutTree(req TransferRequest, report func(Progress)) error {
 	}
 	filesTotal := len(files)
 	if degraded {
-		// 与下载方向同一条 D16 规则：枚举超阈值 ⇒ 分母未知（-1），Done/FilesDone 继续累加。
+		// 与下载方向同一条 D16 规则：软阈值命中 ⇒ 分母未知（-1），Done/FilesDone 继续累加，
+		// 但 files/清单仍是完整枚举结果（不丢条目）。
 		total, filesTotal = -1, -1
 	}
 	// 扫描成功：把真实分母写回聚合器；此后的建远端目录失败也就能报出诚实的「剩余文件数」。
@@ -1205,85 +1321,97 @@ func (g *GoBackend) PutTree(req TransferRequest, report func(Progress)) error {
 // scanLocalTree 递归枚举本地目录：普通文件 + **子目录**（后者供 PutTree 建出空目录，
 // 与 sftp put -r 一致）。rel 统一转成 POSIX 相对路径，便于 path.Join 拼远端路径
 // （Windows 客户端的反斜杠绝不能进远端路径）。文件软链跟随（与远端枚举及现状一致），
-// 目录软链不递归；我方临时/备份文件（本地 .part）不进清单（D18）。
+// 目录软链/Windows junction 不递归；我方临时/备份文件（本地 .part）不进清单（D18）。
 //
-// Task 12 修复轮 1：接受取消上下文与枚举起点时间。WalkDir 不是 ctx 感知 API，靠每一步
-// 的 ctx 检查（scanCheckpoint 注入点 + ctx.Err()）实现扫描相取消；D16 阈值在遍历中评估，
-// 命中即 degraded=true 并停止枚举（SkipAll 丢弃剩余条目）。
-//
-// Task 12 修复轮 2（NEW-3）：阈值判定对**每一个条目**（含目录、含根目录）都执行，而不是
-// 只在追加文件之后 —— 目录-only 树不能因为「没有文件可追加」而绕过 5s 预算。
+// H1/D16 修订后的语义：
+//   - 接受取消上下文与枚举起点时间（WalkDir 非 ctx 感知，靠 scanCheckpoint + ctx 检查）；
+//   - 软阈值命中（文件数 > 20000 或耗时 > 5s）⇒ 只置 degraded=true 并**继续完整枚举**，
+//     绝不返回 fs.SkipAll 丢弃剩余条目；
+//   - 条目总数（文件+子目录）超过硬上限 ⇒ 返回 *scanHardLimitError 中止整项传输；
+//   - 内部临时目录（名字含 PartMarker）命中时 return fs.SkipDir，绝不递归进去；
+//   - 目录软链/junction 不递归、也不作为子目录（PutTree 不跟随目录链接）。
 func scanLocalTree(ctx context.Context, root string, start time.Time) (files []treeFile, subdirs []string, total int64, degraded bool, err error) {
-	// 源目录本身若是软链，WalkDir 不会跟随根（会把它当非目录项、一个文件都枚举不到）：
-	// 先解析成真实目录。用户从系统拖入的目录经常是软链。
+	// 源目录本身若是软链/junction，WalkDir 不会跟随根：先解析成真实目录。
+	// 常规路径走 filepath.EvalSymlinks；Windows junction 不是 ModeSymlink、EvalSymlinks
+	// 不解析，故根是链接类时用 localfs.ResolveRealPath 兜底。
 	if resolved, rerr := filepath.EvalSymlinks(root); rerr == nil {
 		root = resolved
 	}
+	if link, lerr := localfs.IsLinkLike(root); lerr == nil && link {
+		if resolved, rerr := localfs.ResolveRealPath(root); rerr == nil {
+			root = resolved
+		}
+	}
+	entries := 0
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
 		}
-		// I1：扫描相取消的确定性注入点（先钩子、后 ctx 检查）—— 单测在这里卡住扫描，
-		// 调 Cancel(id)（触发 cancel），放行后 ctx.Err() 立刻让整项中止。
+		// I1：扫描相取消的确定性注入点（先钩子、后 ctx 检查）。
 		scanCheckpoint()
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
-		if d.IsDir() {
-			if p != root {
-				rel, rerr := filepath.Rel(root, p)
-				if rerr != nil {
-					return rerr
-				}
-				if !IsInternalTemp(filepath.Base(rel)) {
-					subdirs = append(subdirs, filepath.ToSlash(rel))
-				}
-			}
-			// NEW-3（Task 12 修复轮 2）：目录也必须参与 D16 预算判定 —— 否则「目录-only /
-			// 一个文件都没有」的走查永远碰不到原先只在文件分支里的阈值，可以无限期持有并发
-			// 令牌与传输会话（下载方向的 scanTree 是按目录批检查的，这里补齐对称性）。
-			// 根目录也检查：预算耗尽时连枚举都不再展开。
-			if scanLimit(len(files), time.Since(start)) {
-				degraded = true
-				return fs.SkipAll
-			}
+		if p == root {
 			return nil
 		}
 		info, ierr := d.Info()
 		if ierr != nil {
 			return ierr
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			// 软链：跟随。解析成目录 ⇒ 不递归（与远端 readdir 用 lstat 的语义一致）。
-			st, serr := os.Stat(p)
-			if serr != nil {
-				return serr
-			}
-			info = st
-		}
-		if info.IsDir() || !info.Mode().IsRegular() {
-			return nil
-		}
 		rel, rerr := filepath.Rel(root, p)
 		if rerr != nil {
 			return rerr
 		}
-		if IsInternalTemp(filepath.Base(rel)) {
+		base := filepath.Base(rel)
+		if localfs.IsLinkLikeMode(info.Mode()) {
+			// 目录链接（Unix 软链 / Windows junction）一律不递归；即使 d.IsDir() 为真也跳过整棵子树。
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			if IsInternalTemp(base) {
+				return nil
+			}
+			st, serr := os.Stat(p)
+			if serr != nil {
+				return serr
+			}
+			if st.IsDir() || !st.Mode().IsRegular() {
+				return nil
+			}
+			info = st
+		} else if d.IsDir() {
+			if IsInternalTemp(base) {
+				// M4：内部临时目录必须整棵跳过，不能只跳过目录名再钻进去枚举子项。
+				return fs.SkipDir
+			}
+			entries++
+			if entries > scanHardMaxEntries {
+				return &scanHardLimitError{Limit: scanHardMaxEntries, Seen: entries}
+			}
+			subdirs = append(subdirs, filepath.ToSlash(rel))
+			if scanLimit(len(files), time.Since(start)) {
+				degraded = true
+			}
 			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if IsInternalTemp(base) {
+			return nil
+		}
+		entries++
+		if entries > scanHardMaxEntries {
+			return &scanHardLimitError{Limit: scanHardMaxEntries, Seen: entries}
 		}
 		files = append(files, treeFile{rel: filepath.ToSlash(rel), size: info.Size()})
 		total += info.Size()
-		// D16：阈值在遍历中评估并**停止枚举**（fs.SkipAll 丢弃剩余条目）。这是与下载方向
-		// 「停止发起下一批」对称的真实降级语义 —— 走完整棵树再只报 -1 不算降级（评审 I3）。
 		if scanLimit(len(files), time.Since(start)) {
 			degraded = true
-			return fs.SkipAll
 		}
 		return nil
 	})
-	if err == fs.SkipAll {
-		err = nil
-	}
 	return files, subdirs, total, degraded, err
 }
 
@@ -1372,6 +1500,9 @@ func (g *GoBackend) TransferPutTree(req TransferRequest, report func(Progress)) 
 }
 
 func (g *GoBackend) Remove(host, user, path string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return err
@@ -1407,6 +1538,9 @@ var (
 //   - F6：拒绝 "."/".." 等相对根；遍历有深度与条目数上限，且**在收集阶段**撞上限即
 //     整体失败 —— 此时还没删任何东西，不会留下删一半的树。
 func (g *GoBackend) RemoveRecursive(host, user, remotePath string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	clean := path.Clean(remotePath)
 	if remotePath == "" || remotePath == "/" || clean == "." || clean == ".." || clean == "/" {
 		return fmt.Errorf("拒绝递归删除根路径: %q", remotePath)
@@ -1492,6 +1626,9 @@ func removeDepth(root, p string) int {
 }
 
 func (g *GoBackend) Mkdir(host, user, path string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return err
@@ -1512,6 +1649,9 @@ func (g *GoBackend) Mkdir(host, user, path string) error {
 // Rename 必须覆盖已存在目标（保持旧 sftp rename 语义）→ 用 PosixRename，扩展缺失时明确失败
 // 而不是退化成一条会静默失败的普通 rename（那会让用户以为改名成功了）。
 func (g *GoBackend) Rename(host, user, oldPath, newPath string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return err
@@ -1527,6 +1667,24 @@ func (g *GoBackend) Rename(host, user, oldPath, newPath string) error {
 		return &TransferError{Op: "sftp rename", Host: host, Path: oldPath,
 			Err: errors.New("远端不支持原子覆盖改名，请先删除目标")}
 	}
+	// 新 #9：预检源/目标类型（Lstat 不跟随符号链接）。若目标已存在且源/目标任一方是目录，
+	// 明确拒绝覆盖（中文错误、绝不先删目标）；文件→文件保持 PosixRename 原子替换。
+	oldInfo, oerr := s.Conn.Lstat(oldPath)
+	if oerr != nil {
+		return &TransferError{Op: "sftp rename", Host: host, Path: oldPath, Err: oerr, RemoteMsg: s.Proc.StderrText()}
+	}
+	newInfo, nerr := s.Conn.Lstat(newPath)
+	switch {
+	case nerr == nil:
+		if oldInfo.IsDir() || newInfo.IsDir() {
+			return &TransferError{Op: "sftp rename", Host: host, Path: newPath,
+				Err: fmt.Errorf("拒绝覆盖已存在的目录：目标 %q 已存在，且源或目标为目录；请先删除目标", newPath)}
+		}
+	case os.IsNotExist(nerr):
+		// 目标不存在：允许文件或目录改名（PosixRename 底层是 rename(2)）。
+	default:
+		return &TransferError{Op: "sftp rename", Host: host, Path: newPath, Err: nerr, RemoteMsg: s.Proc.StderrText()}
+	}
 	if err := s.Conn.PosixRename(oldPath, newPath); err != nil {
 		reusable = false
 		return &TransferError{Op: "sftp rename", Host: host, Path: oldPath, Err: err, RemoteMsg: s.Proc.StderrText()}
@@ -1537,6 +1695,9 @@ func (g *GoBackend) Rename(host, user, oldPath, newPath string) error {
 // Connect 对 GoBackend 而言就是「握手 + 探测」；建立长驻会话由池按需完成。
 // 握手成功由池的 dial 包装置 Connected（粘性意图）。
 func (g *GoBackend) Connect(host, user string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	_, err := g.Capabilities(host, user)
 	return err
 }
@@ -1544,6 +1705,9 @@ func (g *GoBackend) Connect(host, user string) error {
 // Search 复用与 BatchBackend 相同的 BFS 主体，lister 传 GoBackend 自己的 ListMany。
 func (g *GoBackend) Search(ctx context.Context, host, user, root, pattern string, maxDepth, limit int,
 	onProgress func(scanned int)) (SearchOutcome, error) {
+	if err := validateHostAlias(host); err != nil {
+		return SearchOutcome{}, err
+	}
 	return searchBFS(ctx, g.ListMany, host, user, root, pattern, maxDepth, limit, onProgress)
 }
 
@@ -1553,6 +1717,9 @@ func (g *GoBackend) Search(ctx context.Context, host, user, root, pattern string
 // 或一条会话被关都会让「按池推导」的实现在连接仍可用时把 UI 翻回未连接。
 // 从未连接过的 host 必须 false（绝不硬造 true）。
 func (g *GoBackend) Connected(host string) bool {
+	if validateHostAlias(host) != nil {
+		return false
+	}
 	g.connMu.Lock()
 	defer g.connMu.Unlock()
 	return g.connected[host]
@@ -1560,6 +1727,9 @@ func (g *GoBackend) Connected(host string) bool {
 
 // Disconnect 关闭该 host 的空闲会话，并清除连接意图（用户显式断开）。
 func (g *GoBackend) Disconnect(host string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	g.clearConnected(host)
 	return g.pool.Disconnect(host)
 }
@@ -1575,15 +1745,16 @@ func (g *GoBackend) Disconnect(host string) error {
 //     再关闭全部会话（中断阻塞中的网络 IO）。强停前绝不清理：只要还有传输可能提交，
 //     就绝不删它的 .part。**注意**：强停只能中断网络 IO，卡在不可中断本地写的传输仍可能
 //     晚于 CloseAll 收尾（见下方 RecoverSwaps 段），不能把它当作「绝无在飞提交」的保证。
-//  3. 关闭全部会话（正常路径：此刻没有在途 IO；强停路径：这是第二次 pool.CloseAll）。
-//     强停路径的第二次调用是**幂等加固**：第一次（第 2 步）取池快照之后仍可能有会话逃过
-//     该快照（并发 dial 完成、刚被重新登记进池），第二次才把它清掉（Task 13 重审 B2 的
-//     窄窗口）。CleanupParts **不在**这条因果里：它在第 4 步才跑，且自己用
-//     Release(s, false) 关掉取来的临时会话，不存在「再补一次 CloseAll」这回事。
-//  4. 清理已知 .part —— 必须放在关会话**之后**：CleanupParts 自己会为每个 host 取会话
-//     （pool.CloseAll 之后仍可 AcquireList 新建）。此时在飞传输要么已结束、要么已被强停；
-//     登记表里剩下的 .part 属于已停止的传输（强停路径下极少数卡死的传输是例外，见下）。
-//  5. 清连接意图（CleanupParts 取会话会重新点亮 Connected，必须在最后清）。
+//  3. 清理已知 .part（M3 修订）：
+//     - **正常路径**（静默成功、此刻没有在途 IO）：在关闭会话**之前**清理，优先复用 idle
+//     会话，不重新拨号；清理完再 pool.CloseAll。
+//     - **强停路径**：先 pool.CloseAll 关闭全部会话，再 CleanupParts —— 后者先尝试复用 idle，
+//     没有可用会话时用 cleanupDialTimeout 短超时拨号（绝不对不可达主机 10s 级串行阻塞退出）。
+//     此时在飞传输要么已结束、要么已被强停；登记表里剩下的 .part 属于已停止的传输
+//     （强停路径下极少数卡死的传输是例外，见下）。
+//  4. 关闭全部会话并清除连接意图。强停路径的第二次 pool.CloseAll 是**幂等加固**（B2 窄窗口）。
+//     CleanupParts 现在不复用 AcquireList，且短超时/复用 idle 的会话都在清理结束时
+//     Release(s, false) 关闭，不会把临时探测会话留在池里，也不会重新点亮 Connected。
 //
 // app.go 的 OnShutdown 在本方法返回后才调用 RecoverSwaps，但两条路径的保证强度不同
 // （Task 13 重审 B1；app.go 的对应注释在 Task 14 已同步，两边必须一致）：
@@ -1620,8 +1791,10 @@ func (g *GoBackend) CloseAll() {
 		g.pool.CloseAll()
 		g.warnf("", "退出静默超过 %s，已强制取消在飞传输并关闭会话后继续退出", grace)
 	}
-	g.pool.CloseAll()
+	// 正常路径下此刻已无在飞传输：先 CleanupParts，可复用 idle 会话而不必重新拨号；
+	// 强停路径下会话已关闭，CleanupParts 会走短超时拨号（有界，不阻塞退出）。
 	g.CleanupParts()
+	g.pool.CloseAll()
 	g.connMu.Lock()
 	g.connected = map[string]bool{}
 	g.connMu.Unlock()
@@ -2105,11 +2278,63 @@ func (g *GoBackend) takeParts() [][4]string {
 	return out
 }
 
+// cleanupDialTimeout 是退出清理为「没有 idle 会话可复用」的主机重新拨号的硬上限（M3）。
+// 不可达主机的 ssh ConnectTimeout=10s，串行等待会无界阻塞退出；这里到点即放弃该主机，
+// 后台拨号若稍后成功会在完成时立刻关闭会话，不泄漏子进程/池条目。
+var cleanupDialTimeout = 1500 * time.Millisecond
+
+// acquireCleanupSession 为退出清理取一条会话：先复用已有 idle（不拨号、不点亮 Connected），
+// 没有时再用 cleanupDialTimeout 有界拨号。返回的会话必须由调用方 Release(s, false) 关闭。
+func (g *GoBackend) acquireCleanupSession(host, user string) (*Session, error) {
+	if err := validateHostAlias(host); err != nil {
+		return nil, err
+	}
+	if s := g.pool.TakeIdle(host, user); s != nil {
+		return s, nil
+	}
+	timeout := cleanupDialTimeout
+	if timeout <= 0 {
+		timeout = 1500 * time.Millisecond
+	}
+	type dialRes struct {
+		s   *Session
+		err error
+	}
+	ch := make(chan dialRes, 1)
+	go func() {
+		s, err := g.pool.dial(host, user)
+		ch <- dialRes{s: s, err: err}
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return nil, r.err
+		}
+		if r.s == nil {
+			return nil, errors.New("会话为空")
+		}
+		r.s.setState(sessBusy)
+		return r.s, nil
+	case <-t.C:
+		// 无法取消进行中的 dial（底层 ssh 子进程无 ctx）；等它结束后立刻关闭，
+		// 绝不留下孤儿会话/子进程，也不让它加入 pool.all 或点亮 Connected。
+		go func() {
+			r := <-ch
+			if r.s != nil {
+				r.s.close()
+			}
+		}()
+		return nil, fmt.Errorf("连接超时（%s）", timeout)
+	}
+}
+
 // CleanupParts 删除登记表里所有已知 .part（本地 os.Remove、远端 Remove），best-effort：
 // 单个失败只发 warn，绝不让清理阻断退出。
 //
-// 远端删除**自己取会话**：修复轮 1（F2）把它移到 pool.CloseAll 之后执行（此时登记表里
-// 剩下的 .part 都属于已静默的传输），pool 关掉后仍可用 AcquireList 新建会话。
+// M3：远端删除优先复用 idle 会话（正常退出路径在 pool.CloseAll 之前调用即可复用），
+// 没有 idle 时才短超时拨号（cleanupDialTimeout）；绝不对不可达主机无界串行重拨。
 func (g *GoBackend) CleanupParts() {
 	parts := g.takeParts()
 	if len(parts) == 0 {
@@ -2131,9 +2356,15 @@ func (g *GoBackend) CleanupParts() {
 			keyHostUser[k] = [2]string{host, user}
 		}
 	}
-	for k, remotes := range remoteByKey {
+	keys := make([]string, 0, len(remoteByKey))
+	for k := range remoteByKey {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		remotes := remoteByKey[k]
 		host, user := keyHostUser[k][0], keyHostUser[k][1]
-		s, err := g.pool.AcquireList(context.Background(), host, user)
+		s, err := g.acquireCleanupSession(host, user)
 		if err != nil {
 			g.warnf(host, "退出清理远端临时文件失败（会话不可用）: %v", err)
 			continue
@@ -2237,7 +2468,9 @@ func isVolumeRootDir(p string) bool {
 // 返回的 reopenSession 由调用方 defer Close：恢复可能与磁盘状态不一致，做完直接关掉，
 // 绝不把这条会话放回 idle 供后续操作复用。
 var probeRecoverSession = func(g *GoBackend, host, user string) (reopenSession, error) {
-	s, err := g.pool.AcquireList(context.Background(), host, user)
+	// M3：走 AcquireRecover（不是 AcquireList）—— 启动恢复探测不点亮粘性 Connected，
+	// 新建会话也不加入 pool.all；关闭时经 pool.Release(s,false) 从池里彻底摘除。
+	s, err := g.pool.AcquireRecover(host, user)
 	if err != nil {
 		return nil, err
 	}
@@ -2245,12 +2478,16 @@ var probeRecoverSession = func(g *GoBackend, host, user string) (reopenSession, 
 		g.pool.Release(s, false)
 		return nil, errors.New("会话没有 SFTP 连接")
 	}
-	return &sessionReopener{s}, nil
+	return &sessionReopener{s: s, pool: g.pool}, nil
 }
 
-// sessionReopener 把 *Session 适配成 reopenSession：close 走 Session.close（有界退出，
-// 保证 ssh 子进程被回收）。
-type sessionReopener struct{ s *Session }
+// sessionReopener 把 *Session 适配成 reopenSession：close 经 pool.Release(s,false)
+// （摘出 pool.all + 有界关闭，回收 ssh 子进程），而不是只 s.close() 把死会话留在池里。
+// pool 为 nil 时退回直接 close（仅供单测构造）。
+type sessionReopener struct {
+	s    *Session
+	pool *Pool
+}
 
 func (r *sessionReopener) exists(p string) (bool, error) {
 	if _, err := r.s.Conn.Stat(p); err != nil {
@@ -2263,7 +2500,13 @@ func (r *sessionReopener) exists(p string) (bool, error) {
 }
 func (r *sessionReopener) remove(p string) error    { return r.s.Conn.Remove(p) }
 func (r *sessionReopener) rename(o, n string) error { return r.s.Conn.Rename(o, n) }
-func (r *sessionReopener) close()                   { r.s.close() }
+func (r *sessionReopener) close() {
+	if r.pool != nil {
+		r.pool.Release(r.s, false)
+		return
+	}
+	r.s.close()
+}
 
 // reopenSession 是恢复探测所需的最小远端能力（单测可注入内存替身，见 gosftp_test.go）。
 type reopenSession interface {
@@ -2292,7 +2535,7 @@ func recoverSwapEntry(sess reopenSession, j *swapJournal, e swapEntry, warnf fun
 	}
 	// 步骤 1：bak 不存在 ⇒ rename 尚未发生（或已被人工清理），条目已无意义。
 	if !bakExists {
-		if derr := j.Done(e.Host, e.User, e.Target); derr != nil {
+		if derr := j.Done(e.Host, e.User, e.Target, e.Bak, e.Part); derr != nil {
 			warnf("恢复 swap：清理条目 %s 失败: %v", e.Target, derr)
 			return fmt.Errorf("清理条目 %s 失败: %w", e.Target, derr)
 		}
@@ -2310,7 +2553,7 @@ func recoverSwapEntry(sess reopenSession, j *swapJournal, e swapEntry, warnf fun
 			warnf("恢复 swap：回滚 %s → %s 失败，保留条目待下次启动: %v", e.Bak, e.Target, rerr)
 			return fmt.Errorf("回滚 %s → %s 失败: %w", e.Bak, e.Target, rerr)
 		}
-		if derr := j.Done(e.Host, e.User, e.Target); derr != nil {
+		if derr := j.Done(e.Host, e.User, e.Target, e.Bak, e.Part); derr != nil {
 			warnf("恢复 swap：回滚成功但清理条目 %s 失败，保留条目: %v", e.Target, derr)
 			return fmt.Errorf("回滚成功但清理条目 %s 失败: %w", e.Target, derr)
 		}
@@ -2321,7 +2564,7 @@ func recoverSwapEntry(sess reopenSession, j *swapJournal, e swapEntry, warnf fun
 		warnf("恢复 swap：删除孤儿备份 %s 失败，保留条目待下次启动: %v", e.Bak, rerr)
 		return fmt.Errorf("删除孤儿备份 %s 失败: %w", e.Bak, rerr)
 	}
-	if derr := j.Done(e.Host, e.User, e.Target); derr != nil {
+	if derr := j.Done(e.Host, e.User, e.Target, e.Bak, e.Part); derr != nil {
 		warnf("恢复 swap：删备份成功但清理条目 %s 失败，保留条目: %v", e.Target, derr)
 		return fmt.Errorf("删备份成功但清理条目 %s 失败: %w", e.Target, derr)
 	}
@@ -2413,6 +2656,10 @@ func (g *GoBackend) RecoverSwaps() (int, error) {
 	for _, k := range keys {
 		group := groups[k]
 		host, user := group[0].Host, group[0].User
+		if verr := validateHostAlias(host); verr != nil {
+			g.warnf("", "恢复 swap：journal 条目的主机别名非法，保留 %d 条条目待人工处理: %v", len(group), verr)
+			continue
+		}
 		// 组内顺序固定（journal 是 append 语义，这里显式排序）。
 		sort.Slice(group, func(i, j int) bool { return group[i].Target < group[j].Target })
 		sess, err := probeRecoverSession(g, host, user)

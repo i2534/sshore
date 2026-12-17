@@ -9,9 +9,10 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
+
+	"sshore/internal/pathguard"
 )
 
 // transferGOOS 是 GetTree 校验远端相对路径时使用的目标平台（注入点，默认 runtime.GOOS）。
@@ -20,35 +21,16 @@ import (
 var transferGOOS = runtime.GOOS
 
 // validateRemoteRel 校验 scanTree 产出的 POSIX 相对路径（rel，分隔符恒为 /）在目标 goos
-// 上落盘是否安全（S2）。rel 的每个路径分量：
+// 上落盘是否安全（S2 / H4）。具体规则统一由 internal/pathguard 提供：
 //   - 不得为空、"." 或 ".."（任何平台）—— ".." 会被 filepath.Join 的 Clean 当目录跳转，
 //     把文件写到目标目录之外；
-//   - goos=windows 时还不得含 "\"、":" 与控制字符 —— POSIX 文件名可合法含这些字符，但
-//     Windows 上 filepath.FromSlash 不处理 "\"，Join 会把 "a\b" 拆成子目录、把 "C:x" 当
-//     盘符相对路径，单个名 `..\..\evil` 更会直接跳出目标目录。
+//   - goos=windows 时逐分量拒绝尾随空格/点（Win32 会剥离它们，使 ".. " 变成 ".."）、
+//     <>:"|?*、反斜杠、控制字符与 Windows 保留设备名（CON/NUL/COM1 等，含带扩展名变体）。
 //
-// 命中危险分量返回指明该分量的错误（调用方据此 fail-fast 整项传输）。goos=linux 时反斜杠
-// 是普通字符，含反斜杠的合法名不受影响。
+// 命中危险分量返回指明该分量的错误（调用方据此 fail-fast 整项传输）。goos=linux 时反斜杠、
+// 冒号与尾随空格都是合法 POSIX 名字字符，不受影响。
 func validateRemoteRel(rel, goos string) error {
-	if rel == "" {
-		return fmt.Errorf("空相对路径")
-	}
-	for _, comp := range strings.Split(rel, "/") {
-		if comp == "" || comp == "." || comp == ".." {
-			return fmt.Errorf("路径分量 %q 非法（空 / . / ..）", comp)
-		}
-		if goos == "windows" {
-			if strings.ContainsAny(comp, "\\:") {
-				return fmt.Errorf("路径分量 %q 含 Windows 非法字符 \\ 或 :", comp)
-			}
-			for _, r := range comp {
-				if r < 0x20 || r == 0x7f {
-					return fmt.Errorf("路径分量 %q 含控制字符", comp)
-				}
-			}
-		}
-	}
-	return nil
+	return pathguard.ValidateRelPath(rel, goos)
 }
 
 // commitDecision 是「是否允许把 .part 提升为最终目标」的判定结果（D15）。
@@ -392,14 +374,37 @@ func isRemoteError(err error) bool {
 // —— Task 12：目录传输（枚举 + 阈值降级 + 聚合进度）——
 
 const (
-	// scanMaxFiles / scanMaxElapsed 是目录枚举的降级阈值（D16，本轮定值）：
-	// 已枚举文件数 > 20000 或枚举耗时 > 5s ⇒ 放弃继续枚举，转不定进度
-	// （Total=-1 && FilesTotal=-1 && Phase=transfer）。具名常量便于按实测调整。
+	// scanMaxFiles / scanMaxElapsed 是目录枚举的**软降级阈值**（D16 修订）：
+	// 已枚举文件数 > 20000 或枚举耗时 > 5s ⇒ 只把进度分母标记为未知（degraded：
+	// Total=-1 && FilesTotal=-1 && Phase=transfer），**继续完整枚举**，绝不丢弃剩余
+	// 条目；枚举完成后仍按完整清单传输全部文件与目录。具名常量便于按实测调整。
 	scanMaxFiles   = 20000
 	scanMaxElapsed = 5 * time.Second
 )
 
-// scanLimitReached 是 D16 的纯判定：文件数超过 20000 或耗时超过 5s 就该降级。
+// scanHardMaxEntries / scanBatchTimeout 是 D16 修订新增的硬约束：
+//   - 枚举条目总数（文件 + 子目录）超过硬上限 ⇒ 明确报错并中止整项传输，绝不返回成功；
+//     目标目录与 .part 均不会创建（扫描先于任何落盘）。
+//   - 单批 ReadDirContext 使用独立超时（与 5s 软阈值互不绑定）；单批超时/ReadDir 失败
+//     一律作为错误返回，绝不静默降级。
+//
+// 声明为 var 便于单测调小确定性地覆盖（生产默认值见下）。
+var (
+	scanHardMaxEntries = 200000
+	scanBatchTimeout   = 30 * time.Second
+)
+
+// scanHardLimitError 是枚举触达硬上限时返回的错误（调用方会包进 *TransferError）。
+type scanHardLimitError struct {
+	Limit int
+	Seen  int
+}
+
+func (e *scanHardLimitError) Error() string {
+	return fmt.Sprintf("目录枚举条目数超过硬上限 %d（已枚举 %d 条），已中止传输", e.Limit, e.Seen)
+}
+
+// scanLimitReached 是 D16 的纯判定：文件数超过 20000 或耗时超过 5s 即标记降级（只降分母）。
 func scanLimitReached(files int, elapsed time.Duration) bool {
 	return files > scanMaxFiles || elapsed > scanMaxElapsed
 }
@@ -464,9 +469,17 @@ type treeFile struct {
 // 返回 files（非目录项）与 subdirs（**子目录**的 POSIX 相对路径）——后者供调用方按 D11
 // 建出目录本身（含空目录，sftp get -r 同样会建出空目录）。
 //
-//   - 每处理完一个目录（一批）就检查 ctx：取消/超时 ⇒ 返回 ctx.Err()，只放弃枚举、不关会话（D16）；
-//   - 每批之后检查 scanLimit：命中 ⇒ 返回 degraded=true 与**已枚举到的**内容；
-//   - 单批用剩余预算的 deadline 调 ReadDirContext（D16「5s = 停止发起下一批」的落地）。
+// H1/D16 修订后的语义：
+//   - 扫描相取消（ctx）⇒ 返回 ctx.Err()，只放弃枚举、不关会话；
+//   - 软阈值命中（文件数 > 20000 或耗时 > 5s）⇒ 只置 degraded=true 并**继续完整枚举**，
+//     不再提前 return 丢弃队列中未扫目录；调用方仍传全量清单，只把进度分母记为 -1；
+//   - 条目总数超过硬上限 ⇒ 返回 *scanHardLimitError（由调用方包成 *TransferError），
+//     目标目录/.part 都不会创建；
+//   - 单批 ReadDirContext 用**独立**的 scanBatchTimeout（不再与 5s 软阈值绑定）；单批超时
+//     或 ReadDir 失败一律返回错误，绝不静默降级成「成功但少传」。
+//   - 符号链接（H9）：readdir 用 lstat，目录软链 IsDir()==false；对软链调用 Conn.Stat
+//     跟随目标——目标是目录则跳过（不入 files/subdirs、不递归），目标是常规文件则按真实
+//     大小入 files；Stat 失败按错误上报。
 //
 // 我方临时/备份文件（PartMarker 中缀）是内部产物，一律不进业务清单（D18）——否则上一次
 // 中断留下的 .part 会被当成真实文件再传一遍。
@@ -485,27 +498,18 @@ func scanTree(ctx context.Context, s *Session, root string, start time.Time) (fi
 		if rel != "" {
 			remoteDir = path.Join(root, rel)
 		}
-		remaining := scanMaxElapsed - time.Since(start)
-		if remaining <= 0 {
-			return files, subdirs, true, nil
-		}
-		bctx, cancel := context.WithTimeout(ctx, remaining)
-		infos, rerr := s.Conn.ReadDirContext(bctx, remoteDir)
-		budgetHit := bctx.Err() != nil
+		bctx, cancel := context.WithTimeout(ctx, scanBatchTimeout)
+		infos, rerr := readRemoteDir(s.Conn, bctx, remoteDir)
 		cancel()
 		if rerr != nil {
 			if cerr := ctx.Err(); cerr != nil {
 				return nil, nil, false, cerr
 			}
-			if budgetHit {
-				// 单批就吃光预算：与「超 5s」同一降级语义（D16）。
-				return files, subdirs, true, nil
-			}
-			return nil, nil, false, rerr
+			return nil, nil, false, fmt.Errorf("枚举远端目录 %s 失败: %w", remoteDir, rerr)
 		}
 		for _, fi := range infos {
 			name := fi.Name()
-			if IsInternalTemp(name) {
+			if name == "." || name == ".." || IsInternalTemp(name) {
 				continue
 			}
 			childRel := name
@@ -515,26 +519,52 @@ func scanTree(ctx context.Context, s *Session, root string, start time.Time) (fi
 			if fi.IsDir() {
 				subdirs = append(subdirs, childRel)
 				queue = append(queue, childRel)
+				if len(files)+len(subdirs) > scanHardMaxEntries {
+					return nil, nil, false, &scanHardLimitError{Limit: scanHardMaxEntries, Seen: len(files) + len(subdirs)}
+				}
 				continue
 			}
-			// 非目录项当文件处理：OpenSSH readdir 用 lstat，目录软链 IsDir()==false 因此不会
-			// 被递归（spec：目录软链不跟随）；文件软链交给 Open/Stat 跟随，与现状一致。
-			files = append(files, treeFile{rel: childRel, size: fi.Size()})
+			// H9：符号链接（readdir lstat 语义）不能直接当普通文件塞进 files —— 指向目录的
+			// 软链会让 GetTree 对目录 Open 报错而整棵树失败。先用 Conn.Stat 跟随探测目标。
+			size := fi.Size()
+			if fi.Mode()&os.ModeSymlink != 0 {
+				remotePath := root
+				if childRel != "" {
+					remotePath = path.Join(root, childRel)
+				}
+				st, serr := s.Conn.Stat(remotePath)
+				if serr != nil {
+					return nil, nil, false, fmt.Errorf("探测远端符号链接 %s 失败: %w", childRel, serr)
+				}
+				if st.IsDir() {
+					// 目录软链：不递归、不入清单（与上传方向 scanLocalTree 对称）。
+					continue
+				}
+				if !st.Mode().IsRegular() {
+					continue
+				}
+				size = st.Size()
+			}
+			files = append(files, treeFile{rel: childRel, size: size})
+			if len(files)+len(subdirs) > scanHardMaxEntries {
+				return nil, nil, false, &scanHardLimitError{Limit: scanHardMaxEntries, Seen: len(files) + len(subdirs)}
+			}
 		}
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, nil, false, cerr
 		}
 		if scanLimit(len(files), time.Since(start)) {
-			return files, subdirs, true, nil
+			// 软阈值只降级分母，不停止枚举（H1/D16 修订）。
+			degraded = true
 		}
 	}
-	return files, subdirs, false, nil
+	return files, subdirs, degraded, nil
 }
 
 // treeProgress 聚合目录传输的进度帧（D7/D16）。
 //
 // Done 是跨文件累计的真实字节（已完成文件的字节 + 当前文件已传字节），FilesDone 是已提交
-// 文件数；降级（枚举被放弃）时 total/files 为 -1，Done/FilesDone 仍真实累加 —— 这正是
+// 文件数；降级（枚举照常完成、只放弃分母）时 total/files 为 -1，Done/FilesDone 仍真实累加 —— 这正是
 // D16 要求的字段闭环：UI 能区分「分母未知但确实在传」与「0 个文件」。
 type treeProgress struct {
 	id    string

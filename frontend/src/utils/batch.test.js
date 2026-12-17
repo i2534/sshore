@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { planTasks, classify, copyName, applyPolicy, needsConfirm, summarize, nextTransferSeq, transferID, POLICY_SKIP, POLICY_RENAME }
   from './batch'
+import { join as localJoin } from './localpath'
 
 const tasks = planTasks({ direction: 'upload', names: ['a.txt', 'b/c'], sourceDir: '/l', targetDir: '/r' })
   .map((t) => ({ ...t, isDir: t.name === 'b/c' }))
@@ -29,6 +30,13 @@ describe('batch 冲突策略', () => {
     expect(copyName('logs', ['logs'])).toBe('logs (2)')
   })
 
+  it('copyName 对带点的目录整体加后缀（不把 .2 之类的段当扩展名）', () => {
+    expect(copyName('v1.2', ['v1.2'], true)).toBe('v1.2 (2)')
+    expect(copyName('logs.d', ['logs.d'], true)).toBe('logs.d (2)')
+    // 显式 isDir=false 仍保留扩展名语义
+    expect(copyName('v1.2', ['v1.2'], false)).toBe('v1 (2).2')
+  })
+
   it('跳过策略：冲突项进 skipped，不产生 rename', () => {
     const { conflicts } = classify(tasks, ['a.txt'])
     const r = applyPolicy(conflicts, POLICY_SKIP, ['a.txt'])
@@ -41,6 +49,26 @@ describe('batch 冲突策略', () => {
     const r = applyPolicy(conflicts, POLICY_RENAME, ['a.txt'])
     expect(r.skipped).toEqual([])
     expect(r.run[0].dst).toBe('/r/a (2).txt')
+    // 保留发起时的源名称：批量收尾清选中必须用 sourceName，否则改名后的副本名清不掉原选中项
+    expect(r.run[0].sourceName).toBe('a.txt')
+  })
+
+  it('另存副本在 Windows 本地路径上保留反斜杠分隔符（不硬拼 /）', () => {
+    const r = applyPolicy([{ name: 'a.txt', dst: 'C:\\work\\a.txt', isDir: false }], POLICY_RENAME, ['a.txt'])
+    expect(r.run[0].name).toBe('a (2).txt')
+    expect(r.run[0].dst).toBe('C:\\work\\a (2).txt')
+    const d = applyPolicy([{ name: 'v1.2', dst: '/r/v1.2', isDir: true }], POLICY_RENAME, ['v1.2'])
+    expect(d.run[0].name).toBe('v1.2 (2)')
+    expect(d.run[0].sourceName).toBe('v1.2')
+  })
+
+  it('planTasks 支持按侧注入拼接函数：Windows 本地源 + POSIX 远程目标不混分隔符', () => {
+    const up = planTasks({ names: ['a.txt'], direction: 'upload', sourceDir: 'C:\\work', targetDir: '/srv', joinSource: localJoin })[0]
+    expect(up.src).toBe('C:\\work\\a.txt')
+    expect(up.dst).toBe('/srv/a.txt')
+    const down = planTasks({ names: ['a.txt'], direction: 'download', sourceDir: '/srv', targetDir: 'C:\\dl', joinTarget: localJoin })[0]
+    expect(down.src).toBe('/srv/a.txt')
+    expect(down.dst).toBe('C:\\dl\\a.txt')
   })
 
   it('弹框条件：有冲突或被过滤隐藏项才弹', () => {

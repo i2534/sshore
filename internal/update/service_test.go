@@ -19,7 +19,7 @@ func newSvc(t *testing.T, version string, opts ...func(*Options)) (*Service, *Op
 		Goos: "linux", Goarch: "amd64", Version: version,
 		ExePath: "/tmp/sshore/sshore",
 		Doer:    &http.Client{},
-		Launch:  func(string, string, []string, []string) error { return nil },
+		Launch:  func(string, string, []string, []string) (int, error) { return 4242, nil },
 		Acquire: func(string) (func(), error) { return func() {}, nil },
 		Emit:    func(string, any) {},
 		Config:  func() Settings { return Settings{Auto: true, Interval: time.Hour, Source: ""} },
@@ -224,7 +224,7 @@ func TestApplyLockFailureGivesChineseMessage(t *testing.T) {
 		o.Acquire = func(string) (func(), error) {
 			return nil, errors.New("CreateMutex: ACCESS_DENIED (errno 5)")
 		}
-		o.Launch = func(string, string, []string, []string) error { launched = true; return nil }
+		o.Launch = func(string, string, []string, []string) (int, error) { launched = true; return 4242, nil }
 	})
 	svc.mu.Lock()
 	svc.info.State = StateReady

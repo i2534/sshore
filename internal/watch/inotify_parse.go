@@ -20,6 +20,9 @@ func ParseInotifyLine(root, line string) (Event, bool) {
 	first := strings.Index(line, "|")
 	last := strings.LastIndex(line, "|")
 	if first < 0 {
+		if isOverflowOnlyLine(line) {
+			return Event{Kind: KindOverflow}, true
+		}
 		return Event{}, false
 	}
 	var full, ev string
@@ -37,6 +40,12 @@ func ParseInotifyLine(root, line string) (Event, bool) {
 		// 与"路径含 |"区分；随后取第一个 | 与最后一个 |，中间整段是路径。
 		full, ev = line[first+1:last], line[last+1:]
 	}
+	// 内核队列溢出（IN_Q_OVERFLOW）必须先于路径前缀检查判定：溢出事件没有
+	// 业务路径（%w%f 可能为空或根目录），拿路径去比 root 会被直接当噪声丢弃，
+	// 表现为"溢出后漏同步且不触发对账"。
+	if toks := splitTokens(ev); hasOverflowToken(toks) {
+		return Event{Kind: KindOverflow}, true
+	}
 	full = strings.TrimSuffix(full, "/")
 	// 必须按**路径边界**判断，不能用裸 HasPrefix：root="/srv/conf" 时
 	// "/srv/conf-backup/x" 也会通过前缀检查，把邻居目录的事件混进来。
@@ -46,10 +55,7 @@ func ParseInotifyLine(root, line string) (Event, bool) {
 	}
 	rel := strings.TrimPrefix(strings.TrimPrefix(full, base), "/")
 
-	toks := map[string]bool{}
-	for _, tk := range strings.Split(ev, ",") {
-		toks[strings.TrimSpace(tk)] = true
-	}
+	toks := splitTokens(ev)
 	// 根目录自身消失：靠事件检测，不能靠进程退出（实测进程会继续运行）。
 	if rel == "" {
 		if toks["DELETE_SELF"] || toks["UNMOUNT"] || toks["IGNORED"] {
@@ -88,6 +94,35 @@ func ParseInotifyLine(root, line string) (Event, bool) {
 	default:
 		return Event{}, false
 	}
+}
+
+// splitTokens 把 %e 的逗号分隔 token 列表切成集合。
+func splitTokens(ev string) map[string]bool {
+	toks := map[string]bool{}
+	for _, tk := range strings.Split(ev, ",") {
+		toks[strings.TrimSpace(strings.ToUpper(tk))] = true
+	}
+	return toks
+}
+
+// hasOverflowToken 识别不同 inotifywait 版本可能打印的队列溢出 token。
+// 常见形态是 OVERFLOW；同时兼容带 Q_ / IN_ 前缀的写法。
+func hasOverflowToken(toks map[string]bool) bool {
+	for tk := range toks {
+		if strings.Contains(tk, "OVERFLOW") {
+			return true
+		}
+	}
+	return false
+}
+
+// isOverflowOnlyLine 兜底无分隔符的溢出输出（如某些裁剪版本只打印 OVERFLOW）。
+func isOverflowOnlyLine(line string) bool {
+	switch strings.ToUpper(strings.TrimSpace(line)) {
+	case "OVERFLOW", "Q_OVERFLOW", "IN_Q_OVERFLOW":
+		return true
+	}
+	return false
 }
 
 // allDigits 判断 s 非空且全为 0-9，用于识别 %T epoch 时间戳前缀。

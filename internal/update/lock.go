@@ -9,4 +9,8 @@ package update
 //
 // 两个实例同时 apply 时会在 ExeDir 内互相 rename，可能把正在替换的
 // 二进制覆盖掉（spec §7.6），所以 apply 前必须先取到这把锁。
+//
+// 主进程成功后不会提前释放这把锁（由进程退出时内核释放）；主进程退出到脚本
+// 完成替换之间的窗口由独立的 .sshore-update.owner 交接记录覆盖（见 owner.go）。
+// 升级脚本不读写锁文件，也不读写 owner 文件。
 const lockFileName = ".sshore-update.lock"

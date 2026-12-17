@@ -163,6 +163,29 @@ describe("update store：progress 归约保留 done/total", () => {
     expect(s.info.done).toBeUndefined();
     expect(s.info.total == null).toBe(true);
   });
+
+  it("seq 守卫：状态已离开 downloading 后，迟到的进度帧不得复活 done/total", () => {
+    const s = useUpdateStore();
+    s.applyState(info({ seq: 5, state: "downloading" }));
+    s.applyProgress({ done: 10, total: 100, percent: 10 });
+    expect(s.info.done).toBe(10);
+    s.applyState(info({ seq: 6, state: "ready" }));
+    // 上一轮下载的迟到进度帧（无 seq）
+    s.applyProgress({ done: 90, total: 100, percent: 90 });
+    expect(s.info.done).toBeUndefined();
+    expect(s.info.total == null).toBe(true);
+    expect(s.info.progress).toBe(0);
+  });
+
+  it("seq 守卫：带 seq 的旧进度帧被丢弃，新 seq 的进度帧在 downloading 下生效", () => {
+    const s = useUpdateStore();
+    s.applyState(info({ seq: 7, state: "downloading" }));
+    s.applyProgress({ seq: 6, done: 90, total: 100, percent: 90 });
+    expect(s.info.done).toBeUndefined();
+    s.applyProgress({ seq: 7, done: 20, total: 100, percent: 20 });
+    expect(s.info.done).toBe(20);
+    expect(s.info.progress).toBe(20);
+  });
 });
 
 describe("update store：事件订阅幂等", () => {

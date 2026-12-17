@@ -838,7 +838,7 @@ func TestMaybeDeleteRecordsNeedsConfirmOnlyForThreshold(t *testing.T) {
 		}
 	})
 
-	t.Run("远端疑似清空：硬拒绝", func(t *testing.T) {
+	t.Run("目录合法删空：挂起待确认而非硬拒绝", func(t *testing.T) {
 		lm := &scriptedListMany{tree: map[string][]sftp.Item{}}
 		c, rule, _ := newManualCtrl(t, lm.list, &fakeXfer{remote: map[string]string{}})
 		r := attachRuntime(t, c, rule)
@@ -848,10 +848,15 @@ func TestMaybeDeleteRecordsNeedsConfirmOnlyForThreshold(t *testing.T) {
 		r.blockDels = false
 		r.stats.DeleteNeedsConfirm = true
 		r.mu.Unlock()
-		// curCount=0 且 PrevCount=1>0 ⇒ "远端本轮为空而上一轮非空"硬拒绝。
+		// 根目录完整扫描存在但内容为空（curCount=0、pending=1）⇒ 合法删空，
+		// 必须走阈值臂挂起等待确认，而不是硬拒绝让最后一个文件永远删不掉。
 		c.maybeDelete(r, 0)
-		if got := c.Stats()[rule.ID]; got.DeleteNeedsConfirm {
-			t.Fatalf("远端疑似清空臂绝不能标记可确认，得到 %+v", got)
+		got := c.Stats()[rule.ID]
+		if !got.DeleteNeedsConfirm {
+			t.Fatalf("完整空扫描应挂起等待确认，得到 %+v", got)
+		}
+		if got.DeletePending != 1 {
+			t.Fatalf("挂起清单应保留 1 条，得到 %+v", got)
 		}
 	})
 }
@@ -959,8 +964,9 @@ func TestConsumeUntrustedRootClearsDeleteConfirm(t *testing.T) {
 	}
 }
 
-// FIX 2 residual（b）：对账扫描出错/不完整时 align 提前返回，必须同时作废"可确认"标记。
-// 否则陈旧标记 + 陈旧指纹会让 ConfirmDeletes 在 fetchMeta 全部"未知"的情况下照删整批。
+// H2 / 新发现 #5：对账扫描出错/不完整时，除作废"可确认"标记外，必须清空旧挂起
+// 删除并冻结删除（blockDels），否则上一轮遗留的 pendingDel 会被任意文件事件以
+// CountKnown=false 放行删除。
 func TestAlignIncompleteScanClearsDeleteConfirm(t *testing.T) {
 	// 空 tree：ScanTree 对根路径返回"未知"（map 缺 key）-> snap.Complete=false。
 	lm := &scriptedListMany{tree: map[string][]sftp.Item{}}
@@ -984,15 +990,21 @@ func TestAlignIncompleteScanClearsDeleteConfirm(t *testing.T) {
 	if got.DeleteNeedsConfirm {
 		t.Fatalf("扫描不完整后必须作废可确认标记，得到 %+v", got)
 	}
-	// 按设计：pendingDel/指纹不动，交给下一轮完整对账重算并重跑闸门。
-	if got.DeleteFingerprint != fp || got.DeletePending != 1 {
-		t.Fatalf("不得改动挂起清单/指纹，得到 %+v（期望 fp=%q pending=1）", got, fp)
+	// 不完整扫描必须清空旧挂起清单与指纹（冻结删除），交给下一轮完整对账重算。
+	if got.DeletePending != 0 || got.DeleteFingerprint != "" {
+		t.Fatalf("不完整扫描必须清空挂起清单/指纹，得到 %+v（旧 fp=%q）", got, fp)
 	}
 	if err := c.ConfirmDeletes(rule.ID, fp); err == nil {
 		t.Fatal("扫描不完整后即使指纹未变，ConfirmDeletes 也必须拒绝")
 	}
 	if _, err := os.Stat(target); err != nil {
 		t.Fatalf("被拒绝的确认绝不能删本地文件: %v", err)
+	}
+	r.mu.Lock()
+	blocked := r.blockDels
+	r.mu.Unlock()
+	if !blocked {
+		t.Fatal("不完整扫描后必须冻结删除（blockDels=true），直到下一轮完整对账确认")
 	}
 }
 

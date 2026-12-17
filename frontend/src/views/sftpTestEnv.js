@@ -8,12 +8,13 @@ import { useLocationsStore } from '../stores/locations'
 import { useSftpUIStore } from '../stores/sftpui'
 import * as sel from '../utils/selection'
 import { copyTargetNames, copyPayload } from '../utils/copy'
-import { join as localJoin, parentOf as localParent, joinRel, splitPath } from '../utils/localpath'
+import { join as localJoin, parentOf as localParent, joinRel, splitPath, validateEntryName } from '../utils/localpath'
 import { actionFor } from '../utils/keys'
 import { clampLogHeight, LOG_DEFAULT_H } from '../utils/logpane'
 import { planTasks, classify, applyPolicy, needsConfirm, summarize, copyName, nextTransferSeq, transferID } from '../utils/batch'
 import { failureText, isInternalTempName, applyProgress, TRANSFER_PROGRESS_EVENT,
-  applyOutcome, applyCancelResult, applyBatchCancel, shouldDispatch, hasCancelled } from '../utils/queue'
+  applyOutcome, applyCancelResult, applyBatchCancel, shouldDispatch, hasCancelled,
+  pushTransfer, cancelPendingBatch, abortPendingForHost } from '../utils/queue'
 import { payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto } from '../utils/dnd'
 import { setSystemDropHandler } from '../utils/systemDrop'
 import { resolvePathInput, REMOTE_HOME } from '../utils/pathbar'
@@ -35,11 +36,12 @@ export function makeSftpEnv({ App, EventsOn, hooks, win, doc, overrides = {} }) 
     // 真实 store 工厂（绑定已被 mock，active pinia 由测试 beforeEach 设置）
     useLogStore, useLocationsStore, useSftpUIStore,
     // 真实纯函数 utils
-    sel, copyTargetNames, copyPayload, localJoin, localParent, joinRel, splitPath,
+    sel, copyTargetNames, copyPayload, localJoin, localParent, joinRel, splitPath, validateEntryName,
     actionFor, clampLogHeight, LOG_DEFAULT_H,
     planTasks, classify, applyPolicy, needsConfirm, summarize, copyName, nextTransferSeq, transferID,
     failureText, isInternalTempName, applyProgress, TRANSFER_PROGRESS_EVENT,
     applyOutcome, applyCancelResult, applyBatchCancel, shouldDispatch, hasCancelled,
+    pushTransfer, cancelPendingBatch, abortPendingForHost,
     payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto,
     setSystemDropHandler, resolvePathInput, REMOTE_HOME, resolveRemoteTarget,
     // DOM 替身（showMenu 读 innerWidth/innerHeight；onFilesDropped 读 querySelector）

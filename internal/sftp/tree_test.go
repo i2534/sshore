@@ -701,40 +701,42 @@ func TestGoBackendPutTreeIgnoresSinglePartPathAndResume(t *testing.T) {
 	}
 }
 
-// TestGoBackendPutTreeDegradesByStoppingLocalWalk（I3）：上传方向的 D16 降级必须是**真的**
-// 停止枚举（在本地 WalkDir 过程中评估阈值并丢弃剩余条目），而不是走完整棵树后只把计数
-// 报成 -1。注入阈值在第 1 个文件后命中：只应上传该文件，且进度分母必须是 -1（降级）。
-// 关掉降级标志（变异 A6）会让首帧分母变正、或把剩余文件也传上去 —— 本用例因此变红。
-func TestGoBackendPutTreeDegradesByStoppingLocalWalk(t *testing.T) {
+// TestGoBackendPutTreeDegradesButStillTransfersAll（H1/D16 修订）：软阈值命中只降级分母，
+// **不得停止枚举或丢弃文件/目录**。注入阈值在第 1 个文件后命中：全部 6 个文件、子目录与
+// 空目录都必须上传成功，进度首/末帧分母为 -1，末帧 FilesDone=6 且 Done 等于全部字节。
+// 旧的「SkipAll 只传 1 个文件」语义会让本用例失败。
+func TestGoBackendPutTreeDegradesButStillTransfersAll(t *testing.T) {
 	remoteRoot, src := t.TempDir(), t.TempDir()
 	makeLocalTree(t, src, map[string]string{
 		"a/1.txt": "1", "a/2.txt": "2", "a/3.txt": "3", "a/4.txt": "4", "a/5.txt": "5",
+		"a/sub/6.txt": "6",
 	})
+	if err := os.MkdirAll(filepath.Join(src, "a", "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	called := false
 	orig := scanLimit
 	scanLimit = func(files int, elapsed time.Duration) bool {
 		called = true
-		return files >= 1 // 第一个文件枚举完就命中阈值
+		return files >= 1 // 第一个文件枚举完就命中软阈值
 	}
 	t.Cleanup(func() { scanLimit = orig })
 
 	g := backendForTestServer(t, remoteRoot)
 	sink := &progressSink{}
 	if err := g.PutTree(TransferRequest{ID: "t12-putdeg", Host: "h", Remote: "a", Local: filepath.Join(src, "a"), Atomic: true}, sink.report); err != nil {
-		t.Fatalf("降级只影响进度字段，传输仍须成功: %v", err)
+		t.Fatalf("软阈值只影响进度字段，传输仍须完整成功: %v", err)
 	}
 	if !called {
 		t.Fatal("scanLimit 注入点未被调用：上传降级是假覆盖")
 	}
-	committed := 0
-	_ = filepath.WalkDir(filepath.Join(remoteRoot, "a"), func(p string, d os.DirEntry, werr error) error {
-		if werr == nil && !d.IsDir() && !IsInternalTemp(d.Name()) {
-			committed++
+	for _, rel := range []string{"1.txt", "2.txt", "3.txt", "4.txt", "5.txt", "sub/6.txt"} {
+		if _, err := os.Stat(filepath.Join(remoteRoot, "a", filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("阈值命中后仍必须上传全部文件，缺 %s: %v", rel, err)
 		}
-		return nil
-	})
-	if committed != 1 {
-		t.Fatalf("降级必须在阈值处停止枚举：只应上传 1 个文件，got %d", committed)
+	}
+	if st, err := os.Stat(filepath.Join(remoteRoot, "a", "empty")); err != nil || !st.IsDir() {
+		t.Fatalf("阈值命中后仍必须建出空目录: err=%v st=%v", err, st)
 	}
 	_, xfer := splitScanFrames(t, sink.all())
 	if len(xfer) == 0 {
@@ -745,8 +747,8 @@ func TestGoBackendPutTreeDegradesByStoppingLocalWalk(t *testing.T) {
 		t.Fatalf("降级首帧必须 Total=-1/FilesTotal=-1/Phase=transfer, got %+v", first)
 	}
 	last := xfer[len(xfer)-1]
-	if last.Total != -1 || last.FilesTotal != -1 || last.FilesDone != 1 || last.Done != 1 {
-		t.Fatalf("降级末帧应保留真实 Done/FilesDone 但分母未知, got %+v", last)
+	if last.Total != -1 || last.FilesTotal != -1 || last.FilesDone != 6 || last.Done != 6 {
+		t.Fatalf("降级末帧应保留真实 Done=6/FilesDone=6 但分母未知, got %+v", last)
 	}
 	for _, p := range xfer {
 		if p.Total > 0 || p.FilesTotal > 0 {
@@ -861,8 +863,8 @@ func TestGoBackendPutTreePartialFailureReportsCountsAndFinalFrame(t *testing.T) 
 }
 
 // TestScanTreeSkipsInternalTempAndDoesNotFollowDirSymlinks（M1）：远端枚举必须
-// ①跳过名字含 PartMarker 的内部临时/备份文件（D18），②不递归目录软链（只当普通项，
-// 绝不进入其子树）。两个不变量各自被变异 A3/A7 移除后会分别让断言失败。
+// ①跳过名字含 PartMarker 的内部临时/备份文件（D18），②目录软链既不入 files 也不入
+// subdirs、不递归（H9：Conn.Stat 探测目标为目录则跳过）。
 func TestScanTreeSkipsInternalTempAndDoesNotFollowDirSymlinks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows 创建软链需要额外权限")
@@ -904,8 +906,8 @@ func TestScanTreeSkipsInternalTempAndDoesNotFollowDirSymlinks(t *testing.T) {
 		t.Fatalf("真实文件必须被枚举到，got %v", fileSet)
 	}
 	for rel := range fileSet {
-		if strings.HasPrefix(rel, "linkdir/") {
-			t.Fatalf("目录软链子树不得进清单: %s", rel)
+		if rel == "linkdir" || strings.HasPrefix(rel, "linkdir/") {
+			t.Fatalf("目录软链本身及其子树都不得进清单: %s", rel)
 		}
 	}
 	subSet := map[string]bool{}
@@ -1010,11 +1012,10 @@ func TestTreeProgressReconcilesDivergentSources(t *testing.T) {
 
 // —— Task 12 修复轮 2 新增用例（NEW-1 / NEW-2 / NEW-3 / I2 / I4 / 缺失的取消用例）——
 
-// TestScanLocalTreeDirectoryOnlyHonorsElapsedBudget（NEW-3）：D16 的预算判定必须对目录也生效。
-// 旧实现只在**追加文件之后**检查阈值，于是一棵只有目录、没有文件的树永远碰不到 5s 预算，
-// 可以无限期持有并发令牌与传输会话（下载方向的 scanTree 是按目录批检查的）。
-// 这里用一个「起点在 2*scanMaxElapsed 之前」的 start 模拟极小预算：走查必须降级并停止。
-func TestScanLocalTreeDirectoryOnlyHonorsElapsedBudget(t *testing.T) {
+// TestScanLocalTreeDirectoryOnlyDegradesButEnumeratesAll（H1/D16 修订 + NEW-3）：
+// 软阈值判定必须对目录也生效，但命中后**只降级分母、继续完整枚举**（不再 SkipAll 丢条目）。
+// 目录-only 树在预算耗尽后仍须枚举出全部目录，且 degraded=true。
+func TestScanLocalTreeDirectoryOnlyDegradesButEnumeratesAll(t *testing.T) {
 	root := t.TempDir()
 	allDirs := 0
 	for _, d := range []string{"d1", "d2", "d3", "d4", "d5"} {
@@ -1038,16 +1039,16 @@ func TestScanLocalTreeDirectoryOnlyHonorsElapsedBudget(t *testing.T) {
 		t.Fatalf("预算充足时应完整枚举 %d 个目录，got %d (%v)", allDirs, len(dirs), dirs)
 	}
 
-	// 预算早已耗尽（等价于极小预算）：即使一个文件都没有，也必须停止走查并降级。
+	// 预算早已耗尽：必须置 degraded，但仍完整枚举全部目录（绝不截断）。
 	_, dirs2, _, degraded2, err2 := scanLocalTree(context.Background(), root, time.Now().Add(-2*scanMaxElapsed))
 	if err2 != nil {
 		t.Fatalf("scanLocalTree(耗尽预算): %v", err2)
 	}
 	if !degraded2 {
-		t.Fatal("NEW-3：目录-only 树在预算耗尽后也必须降级并停止枚举（只按文件检查会漏掉这条路径）")
+		t.Fatal("目录-only 树在预算耗尽后必须降级（只按文件检查会漏掉这条路径）")
 	}
-	if len(dirs2) >= allDirs {
-		t.Fatalf("枚举未在预算处停止：枚举到 %d/%d 个目录（%v）", len(dirs2), allDirs, dirs2)
+	if len(dirs2) != allDirs {
+		t.Fatalf("软阈值不得丢弃条目：应完整枚举 %d 个目录，got %d (%v)", allDirs, len(dirs2), dirs2)
 	}
 }
 

@@ -9,27 +9,35 @@ set -u
 SELF=$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")
 
 PID=""; TARGET=""; PENDING=""; BACKUP=""; SIZE=""; LOG=""; WAIT=60
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --pid) PID="$2"; shift 2 ;;
-    --target) TARGET="$2"; shift 2 ;;
-    --pending) PENDING="$2"; shift 2 ;;
-    --backup) BACKUP="$2"; shift 2 ;;
-    --size) SIZE="$2"; shift 2 ;;
-    --log) LOG="$2"; shift 2 ;;
-    --wait) WAIT="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
 
 fail() {
-  printf "STEP=%s ERR=%s\nRESULT=fail:%s\n" "$1" "$2" "$1" >> "$LOG"
+  printf "STEP=%s ERR=%s\nRESULT=fail:%s\n" "$1" "$2" "$1" >> "${LOG:-/dev/null}" 2>/dev/null || true
   # 参数类失败按 spec §8.2 退 2，其余（0/3/5/6/launch/wait）退 3
   case "$1" in
     args) exit 2 ;;
     *) exit 3 ;;
   esac
 }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid|--target|--pending|--backup|--size|--log|--wait)
+      # 缺参校验：选项后没有取值时不能依赖 set -u 的未绑定变量报错
+      #（那样会直接退出且不写 RESULT=fail:args 协议）。
+      [ $# -ge 2 ] || fail args "参数 $1 缺少取值"
+      case "$1" in
+        --pid) PID="$2" ;;
+        --target) TARGET="$2" ;;
+        --pending) PENDING="$2" ;;
+        --backup) BACKUP="$2" ;;
+        --size) SIZE="$2" ;;
+        --log) LOG="$2" ;;
+        --wait) WAIT="$2" ;;
+      esac
+      shift 2 ;;
+    *) shift ;;
+  esac
+done
 
 [ -n "$LOG" ] || LOG=/dev/null
 : > "$LOG" 2>/dev/null || fail args "无法创建日志文件"

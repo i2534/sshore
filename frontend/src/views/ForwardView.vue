@@ -18,6 +18,8 @@ const states = ref({})
 const dialog = ref({ visible: false, mode: 'confirm', title: '', message: '', initial: '' })
 let dialogResolve = null
 function openConfirm(title, message) {
+  // 旧对话框未结算就再次打开时，先按取消结算旧 Promise，防止覆盖 resolver 造成悬挂。
+  if (dialogResolve) { const prev = dialogResolve; dialogResolve = null; prev(null) }
   return new Promise((resolve) => {
     dialog.value = { visible: true, mode: 'confirm', title, message, initial: '' }
     dialogResolve = resolve
@@ -153,12 +155,13 @@ onUnmounted(() => {
         </div>
         <div class="row">
           <label>跳板机 <input v-model="form.proxy_jump" placeholder="optional (ssh alias)" /></label>
+          <label class="check"><input v-model="form.auto_reconnect" type="checkbox" /> 断线自动重连</label>
           <button type="submit">{{ editingId ? '保存' : '创建' }}</button>
           <button type="button" @click="showForm = false">取消</button>
         </div>
       </form>
 
-      <RuleCard v-for="t in tunnels" :key="t.id" :tunnel="t" :state="states[t.id]"
+      <RuleCard v-for="t in tunnels" :key="t.id" :tunnel="t" :state="states[t.id]" log-scope="forward"
         @edit="openEdit" @delete="remove" @changed="refresh" />
       <p v-if="loadError" class="empty err">加载失败: {{ loadError }}</p>
       <p v-if="opError" class="empty err">操作失败: {{ opError }}</p>
@@ -169,7 +172,7 @@ onUnmounted(() => {
         <button @click="doImport">导入</button>
       </div>
     </div>
-    <div class="panel ui-panel"><LogPanel :tunnels="tunnels" :source-types="['tunnel', 'system']" /></div>
+    <div class="panel ui-panel"><LogPanel :tunnels="tunnels" :source-types="['tunnel', 'system']" scope="forward" /></div>
 
     <AppDialog
       :visible="dialog.visible"
@@ -189,6 +192,8 @@ onUnmounted(() => {
 .form { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); }
 .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .row label { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-12); color: var(--text-dim); }
+.row label.check { flex-direction: row; align-items: center; gap: 6px; }
+.row label.check input { width: auto; }
 .import { display: flex; gap: 6px; margin-top: 12px; }
 .import input { flex: 1; }
 .mode-hint { margin: -4px 0 10px; color: var(--text-faint); font-size: var(--fs-12); line-height: 1.4; }

@@ -2,6 +2,7 @@
 import { ref, computed, watch, nextTick } from 'vue'
 import { useLogStore } from '../stores/logs'
 import { fmtLogTime } from '../utils/time'
+import { sourceLabels, logMatches } from '../utils/logfilter'
 
 const props = defineProps({
   // 可选:隧道规则列表(forward 视图传入)。有值时显示"按规则过滤"chips,
@@ -11,6 +12,9 @@ const props = defineProps({
   // 空数组 = 不过滤(全部类型)。无 source_type 的事件(视图本地错误)
   // 始终显示。
   sourceTypes: { type: Array, default: () => [] },
+  // 视图级过滤作用域（'forward' / 'sync' / 'sftp'）：每个面板独立保存过滤条件，
+  // 不再共用全局 filterSource，避免在转发页筛规则后把同步页日志滤空。
+  scope: { type: String, default: '' },
 })
 
 const logStore = useLogStore()
@@ -21,23 +25,34 @@ const stick = ref(true)
 const chips = computed(() =>
   props.tunnels.map(t => ({ id: t.id, label: t.name || t.host })).filter(c => c.label))
 
-// filterSource 命中的若是某条规则,输入框显示规则名而非 32 位 id。
+// 当前 scope 的过滤条件；无 scope 时退回 store 的 legacy 字段（兼容旧调用）。
+const filter = computed(() => ({
+  source: logStore.sourceFor(props.scope),
+  level: logStore.levelFor(props.scope),
+}))
+// 规则/隧道元信息：id → { name, host }，用于按名称/主机匹配与展示。
+const labels = computed(() => sourceLabels(props.tunnels))
+
+// 输入框显示：若当前过滤值恰好是某条规则的 id，显示规则名而非 32 位 id。
 const displaySource = computed(() => {
-  const s = logStore.filterSource
+  const s = filter.value.source
   if (!s) return ''
   const t = props.tunnels.find(t => t.id === s)
   return t ? (t.name || t.host) : s
 })
 
-// 视图内可见日志:按 source_type 过滤(转发面板看不到 SFTP 日志,反之亦然)。
+// 视图内可见日志:按 source_type 过滤(转发面板看不到 SFTP 日志,反之亦然)；
+// 来源过滤按规则名/主机/id 匹配（见 utils/logfilter）。
 const visibleLogs = computed(() => {
-  const out = logStore.filtered
-  if (!props.sourceTypes.length) return out
-  return out.filter(l => !l.source_type || props.sourceTypes.includes(l.source_type))
+  const f = filter.value
+  return logStore.logs.filter((l) => {
+    if (props.sourceTypes.length && l.source_type && !props.sourceTypes.includes(l.source_type)) return false
+    return logMatches(l, f, labels.value)
+  })
 })
 
 function toggleChip(id) {
-  logStore.filterSource = logStore.filterSource === id ? '' : id
+  logStore.toggleFilterSource(props.scope, id)
 }
 
 function onScroll() {
@@ -59,7 +74,7 @@ watch(() => visibleLogs.value.length, async () => {
 })
 
 // 切换过滤条件后强制回到底部。
-watch(() => [logStore.filterSource, logStore.filterLevel], async () => {
+watch(() => [filter.value.source, filter.value.level], async () => {
   stick.value = true
   await nextTick()
   scrollToBottom()
@@ -69,20 +84,20 @@ watch(() => [logStore.filterSource, logStore.filterLevel], async () => {
 <template>
   <div class="logpanel">
     <div v-if="chips.length" class="chips">
-      <button :class="['chip', { active: !logStore.filterSource }]" @click="logStore.filterSource = ''">全部</button>
+      <button :class="['chip', { active: !filter.source }]" @click="logStore.setFilterSource(scope, '')">全部</button>
       <button
         v-for="c in chips" :key="c.id"
-        :class="['chip', { active: logStore.filterSource === c.id }]"
+        :class="['chip', { active: filter.source === c.id }]"
         @click="toggleChip(c.id)"
       >{{ c.label }}</button>
     </div>
     <div class="logbar">
       <input
         :value="displaySource"
-        @input="logStore.filterSource = $event.target.value"
+        @input="logStore.setFilterSource(scope, $event.target.value)"
         placeholder="按来源筛选（规则名/主机）"
       />
-      <select v-model="logStore.filterLevel">
+      <select :value="filter.level" @change="logStore.setFilterLevel(scope, $event.target.value)">
         <option value="">全部</option>
         <option value="info">INFO</option>
         <option value="warn">WARN</option>

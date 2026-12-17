@@ -8,6 +8,10 @@ const props = defineProps({
   total: { type: Number, default: 0 },
   conflicts: { type: Array, default: () => [] },
   hiddenSelected: { type: Number, default: 0 },
+  // 目录冲突（决策 C）：任一方为目录时禁用「覆盖全部」，只允许跳过/另存副本。
+  // 由调用方根据源项/目标项是否含目录判定，组件本身不猜。
+  allowOverwrite: { type: Boolean, default: true },
+  overwriteReason: { type: String, default: '' },
 })
 const emit = defineEmits(['confirm', 'cancel'])
 const policy = ref(POLICY_SKIP)
@@ -23,12 +27,25 @@ watch(() => props.visible, async (v) => {
   if (overlay.value) overlay.value.focus()
 })
 
+watch(() => props.allowOverwrite, (ok) => {
+  if (!ok && policy.value === POLICY_OVERWRITE) policy.value = POLICY_SKIP
+})
+
+const effectiveOverwriteReason = () => props.overwriteReason ||
+  '冲突项中包含目录，不能安全覆盖目录（目录覆盖不受支持）；请选择跳过已存在项或另存副本。'
+
+function effectivePolicy() {
+  if (!props.conflicts.length) return POLICY_SKIP
+  if (!props.allowOverwrite && policy.value === POLICY_OVERWRITE) return POLICY_SKIP
+  return policy.value
+}
+
 function shown() { return props.conflicts.slice(0, MAX_LIST) }
 function more() { return Math.max(0, props.conflicts.length - MAX_LIST) }
 </script>
 
 <template>
-  <div v-if="visible" ref="overlay" tabindex="-1" class="ui-overlay">
+  <div v-if="visible" ref="overlay" tabindex="-1" class="ui-overlay" @keydown.stop>
     <div class="dialog" role="dialog" aria-label="投递确认">
       <div class="dtitle">{{ conflicts.length ? '目标已存在同名项' : '确认投递' }}</div>
       <p class="dmsg">
@@ -37,9 +54,10 @@ function more() { return Math.max(0, props.conflicts.length - MAX_LIST) }
       </p>
       <p v-if="conflicts.length" class="dlist">{{ shown().join(' · ') }}<template v-if="more()"> 等 {{ more() }} 项</template></p>
       <template v-if="conflicts.length">
-        <label class="opt" :class="{ sel: policy === POLICY_OVERWRITE }">
+        <label v-if="allowOverwrite" class="opt" :class="{ sel: policy === POLICY_OVERWRITE }">
           <input type="radio" :value="POLICY_OVERWRITE" v-model="policy" /> 覆盖全部
         </label>
+        <p v-else class="dir-hint" data-role="overwrite-disabled">{{ effectiveOverwriteReason() }}</p>
         <label class="opt" :class="{ sel: policy === POLICY_SKIP }">
           <input type="radio" :value="POLICY_SKIP" v-model="policy" /> 跳过已存在项
         </label>
@@ -49,7 +67,7 @@ function more() { return Math.max(0, props.conflicts.length - MAX_LIST) }
       </template>
       <div class="dbtns">
         <button @click="emit('cancel')">取消本次批量</button>
-        <button class="primary" @click="emit('confirm', conflicts.length ? policy : POLICY_SKIP)">开始</button>
+        <button class="primary" @click="emit('confirm', effectivePolicy())">开始</button>
       </div>
     </div>
   </div>
@@ -65,6 +83,7 @@ function more() { return Math.max(0, props.conflicts.length - MAX_LIST) }
 .opt { display: flex; gap: 6px; align-items: center; padding: 6px; border: 1px solid var(--border); border-radius: 5px; margin-top: 6px; color: var(--text); font-size: var(--fs-13); }
 .opt.sel { border-color: var(--accent); background: var(--surface); }
 .opt input { width: auto; }
+.dir-hint { color: var(--warning); font-size: var(--fs-12); margin: 6px 0; line-height: 1.5; }
 .dbtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 </style>

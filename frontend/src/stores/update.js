@@ -88,11 +88,15 @@ export const useUpdateStore = defineStore("update", {
       return true;
     },
     // 进度归约：保留 done/total（progressText 的「已下载 / 总字节」依赖它们）。
+    // seq 守卫：进度帧若带 seq 且落后于当前快照（或状态已离开 downloading）则丢弃 ——
+    // 否则上一轮下载的迟到进度帧会把 ready/idle 快照的 done/total 重新写回来。
     // total<=0 表示未知总长：若同时有可用 percent，就不能留下 total<=0，
     // 否则 progressPercent 会直接返回 null，把已知百分比退化为 indeterminate（Task 13 评审 Minor 1）。
     // 未知总长且无 percent（后端用 -1）时保留 done 与 total，UI 走「已下载 X」+ indeterminate。
     applyProgress(payload) {
       if (!payload) return;
+      if (payload.seq !== undefined && Number.isFinite(Number(payload.seq)) && Number(payload.seq) < this.lastSeq) return;
+      if (this.lastSeq >= 0 && this.info.state !== "downloading") return;
       const done = Number(payload.done);
       const total = Number(payload.total);
       const percent = Number(payload.percent);

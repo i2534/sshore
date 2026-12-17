@@ -48,6 +48,8 @@ export function DiscardUpdateDownload():Promise<void>;
 
 export function GetAppInfo():Promise<main.AppInfo>;
 
+export function GetConfigStatus():Promise<main.ConfigStatus>;
+
 export function GetSettings():Promise<config.AppSettings>;
 
 export function GetSftpUI():Promise<config.SftpUIState>;

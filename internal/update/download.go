@@ -18,7 +18,8 @@ type DownloadOpt struct {
 	Progress    func(done, total int64)
 }
 
-// Download 把 url 流式写到 dest（失败/取消会删除 dest）。
+// Download 把 url 流式写到 dest；dest 必须以 O_EXCL 独占创建（不覆盖、不跟随
+// 已存在的符号链接），失败/取消只删除本次创建的文件。
 func (c *Client) Download(ctx context.Context, url, dest string, opt DownloadOpt) error {
 	if c.HTTP == nil {
 		return errors.New("未配置 HTTP 客户端")
@@ -43,7 +44,9 @@ func (c *Client) Download(ctx context.Context, url, dest string, opt DownloadOpt
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("下载失败：HTTP %d", resp.StatusCode)
 	}
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// O_EXCL：dest 已存在（含符号链接）时直接失败，避免可预测临时路径被抢占
+	// 或被写穿链接（服务端使用私有临时目录 + 固定文件名，此处再加一道独占保护）。
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

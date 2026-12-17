@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-// Acquire 在 exeDir 上取排他锁（命名互斥体）。
+// Acquire 在 exeDir 上取排他锁（命名互斥体），并在拿到 OS 锁后校验
+// .sshore-update.owner 交接记录（同 Unix 侧）。
 //
 // 返回非 nil 的 release 时加锁成功；release 幂等，重复调用安全。
 // 互斥体句柄随进程关闭，进程退出时锁自动释放，脚本不需要参与。
@@ -35,6 +37,10 @@ func Acquire(exeDir string) (func(), error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("创建互斥体失败：%w", err)
+	}
+	if rec, blocked := ownerBlocks(exeDir, time.Now()); blocked {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("另一个实例正在升级（%s pid=%d）", rec.State, rec.PID)
 	}
 	var once sync.Once
 	return func() {

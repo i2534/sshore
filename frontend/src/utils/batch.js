@@ -9,6 +9,14 @@ function joinDir(dir, name) {
   return dir.replace(/\/+$/, '') + '/' + name
 }
 
+// 把路径最后一段替换成 newName，保留原有分隔符风格（Windows 的 \ 与 POSIX 的 / 都支持）。
+function replaceBase(dst, newName) {
+  const s = String(dst || '')
+  const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+  if (idx < 0) return newName
+  return s.slice(0, idx + 1) + newName
+}
+
 // —— 传输 id 生成（Task 9）——
 // 绑定 SftpGet/SftpPut 的**首参**已从 host 变成 id，事件 sftp:transfer-progress 也按 id 关联。
 // 格式 t<seq>-<n>：seq 一批一个（nextTransferSeq），n 是批内序号。绝不能把 host 传成首参 ——
@@ -26,12 +34,16 @@ export function transferID(seq, n) {
 }
 
 // isDirMap: { [name]: boolean }，由调用方从 items 构造。目录项决定执行时走递归传输。
-export function planTasks({ direction, names, sourceDir, targetDir, isDirMap }) {
+// joinSource/joinTarget：各侧的拼接函数（本地走 localpath.join、远程走 POSIX join）。
+// 不传时保持既有 POSIX 语义，兼容既有调用方与单测。
+export function planTasks({ direction, names, sourceDir, targetDir, isDirMap, joinSource, joinTarget }) {
   const dirs = isDirMap || {}
+  const joinSrc = joinSource || joinDir
+  const joinDst = joinTarget || joinDir
   return names.map((name) => ({
     name,
-    src: joinDir(sourceDir, name),
-    dst: joinDir(targetDir, name),
+    src: joinSrc(sourceDir, name),
+    dst: joinDst(targetDir, name),
     isDir: !!dirs[name],
   }))
 }
@@ -45,10 +57,11 @@ export function classify(tasks, existingNames) {
   return { clean, conflicts }
 }
 
-export function copyName(name, takenNames) {
+// isDir：目录名里的点不是扩展名（如 "v1.2"、"logs.d"），必须整体加后缀。
+export function copyName(name, takenNames, isDir = false) {
   const taken = new Set(takenNames)
   const dot = name.lastIndexOf('.')
-  const hasExt = dot > 0
+  const hasExt = !isDir && dot > 0
   const base = hasExt ? name.slice(0, dot) : name
   const ext = hasExt ? name.slice(dot) : ''
   for (let i = 2; i < 1000; i++) {
@@ -63,9 +76,10 @@ export function applyPolicy(conflicts, policy, takenNames) {
   if (policy === POLICY_SKIP) return { run: [], skipped: conflicts }
   if (policy === POLICY_OVERWRITE) return { run: conflicts, skipped: [] }
   const run = conflicts.map((t) => {
-    const newName = copyName(t.name, taken)
+    const sourceName = t.sourceName || t.name
+    const newName = copyName(t.name, taken, !!t.isDir)
     taken.push(newName)
-    return { ...t, name: newName, dst: joinDir(t.dst.replace(/\/[^/]*$/, ''), newName) }
+    return { ...t, name: newName, sourceName, dst: replaceBase(t.dst, newName) }
   })
   return { run, skipped: [] }
 }

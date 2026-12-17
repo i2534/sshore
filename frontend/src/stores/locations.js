@@ -36,8 +36,12 @@ export const useLocationsStore = defineStore('locations', {
       this.loaded = true
     },
     async addBookmark(b) {
+      // 双去重：内存里已有同 scope/host/path 就直接短路（后端也去重，但并发双击时
+      // 仅靠后端会让内存列表 concat 出重复项）；IPC 返回后再确认一次，避免并发叠加。
+      const same = (x) => x.scope === b.scope && x.host === b.host && x.path === b.path
+      if (this.bookmarks.some(same)) return
       await AddBookmark(b)
-      this.bookmarks = this.bookmarks.concat([b])
+      if (!this.bookmarks.some(same)) this.bookmarks = this.bookmarks.concat([b])
     },
     async removeBookmark(scope, host, path) {
       await RemoveBookmark(scope, host, path)

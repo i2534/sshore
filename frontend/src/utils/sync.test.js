@@ -162,6 +162,7 @@ describe('排除项与表单', () => {
     expect(validateSyncRuleForm({ ...ok, remote_path: '' })).toBe('远端路径不能为空')
     expect(validateSyncRuleForm({ ...ok, remote_path: 'rel/path' })).toContain('绝对路径')
     expect(validateSyncRuleForm({ ...ok, remote_path: '~/x' })).toBe('')
+    expect(validateSyncRuleForm({ ...ok, remote_path: '~user/x' })).toContain('~user')
     expect(validateSyncRuleForm({ ...ok, local_path: '  ' })).toBe('本地路径不能为空')
     expect(validateSyncRuleForm({ ...ok, max_depth: 999 })).toContain('max_depth')
     expect(validateSyncRuleForm({ ...ok, max_depth: -1 })).toBe('')

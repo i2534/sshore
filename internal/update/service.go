@@ -56,13 +56,14 @@ type Settings struct {
 type Options struct {
 	Goos, Goarch, Version, ExePath string
 	Doer                           Doer
-	Launch                         func(goos, path string, args, env []string) error
-	Acquire                        func(exeDir string) (func(), error)
-	Emit                           func(event string, payload any)
-	Log                            func(msg string) // 诊断日志（门卫原因 / X-RateLimit / 自动检查失败）→ 前端日志面板
-	Config                         func() Settings
-	Save                           func(Settings) error
-	Now                            func() time.Time
+	// Launch 分离启动升级脚本并返回脚本 PID（owner 交接记录需要按 PID 判活/清理）。
+	Launch  func(goos, path string, args, env []string) (int, error)
+	Acquire func(exeDir string) (func(), error)
+	Emit    func(event string, payload any)
+	Log     func(msg string) // 诊断日志（门卫原因 / X-RateLimit / 自动检查失败）→ 前端日志面板
+	Config  func() Settings
+	Save    func(Settings) error
+	Now     func() time.Time
 }
 
 // UpdateInfo 是前后端唯一契约（JSON 字段见 spec §5.2）。
@@ -92,11 +93,60 @@ type Service struct {
 	rel       Release
 	checksums map[string]string
 	cancelDL  context.CancelFunc
+	dlSeq     uint64
 	pending   Plan
-	stopCh    chan struct{}
+	gen       *loopGeneration
+	baseCtx   context.Context
 	stopped   bool
 	// rateReset 是限流解除时刻（来自 X-RateLimit-Reset）；在该时刻前不自动重试（spec §7.2.3）。
 	rateReset time.Time
+
+	// checkSeq/checkCtx 标识当前占用 checking 状态的检查，用于代际切换或
+	// 调用方取消时判断是否还能接管/收尾（避免 checking 卡死新代）。
+	checkSeq int64
+	checkCtx context.Context
+
+	// 以下字段仅用于可注入钩子与测试，生产路径保持默认值。
+	firstDelay     time.Duration
+	tempBase       string
+	beforeDownload func()
+	discardHook    func()
+}
+
+// loopGeneration 是调度循环的一代：stopCh/ctx 成对创建与取消。
+// Reconfigure/Shutdown 只取消旧代；loop 入口一次性捕获自己这一代，
+// 不再每轮重读共享字段，避免「旧 loop 拿到新 stopCh」而永久泄漏。
+type loopGeneration struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopCh   chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+	doneOnce sync.Once
+}
+
+func newLoopGeneration(parent context.Context) *loopGeneration {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return &loopGeneration{
+		ctx:    ctx,
+		cancel: cancel,
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+}
+
+func (g *loopGeneration) stop() {
+	g.stopOnce.Do(func() {
+		g.cancel()
+		close(g.stopCh)
+	})
+}
+
+func (g *loopGeneration) finish() {
+	g.doneOnce.Do(func() { close(g.done) })
 }
 
 // New 构造服务；零值 App 场景下也不会 panic（Info 返回 disabled 快照）。
@@ -110,9 +160,17 @@ func New(o Options) *Service {
 	if o.Config == nil {
 		o.Config = func() Settings { return Settings{} }
 	}
-	s := &Service{opts: o, stopCh: make(chan struct{})}
+	s := &Service{opts: o, firstDelay: 5 * time.Second}
 	s.info = UpdateInfo{State: StateIdle, Current: o.Version, Source: DefaultSource}
 	return s
+}
+
+// now 返回当前时间（可经 Options.Now 注入以测试 deadline）。
+func (s *Service) now() time.Time {
+	if s.opts.Now != nil {
+		return s.opts.Now()
+	}
+	return time.Now()
 }
 
 // Info 返回快照（含 seq，前端据此丢弃迟到载荷）。
@@ -197,10 +255,19 @@ func (s *Service) resolveSource() (string, string) {
 
 // Check 执行一次检查；manual=false 时受门卫与轮询约束。
 func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Config/resolveSource 只读注入依赖（生产 Config 走独立的配置锁，不重入
 	// s.mu），放在临界区外读取；守卫判断与置位则必须在同一临界区完成（I-1 同形）。
 	cfg := s.opts.Config()
 	src, warn := s.resolveSource()
+	// 检查请求总超时 10s（spec §7.2.2）；创建在守卫之前，便于记录当前检查的 ctx。
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return s.Info(), nil
+	}
 
 	s.mu.Lock()
 	switch s.info.State {
@@ -209,8 +276,12 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 		s.mu.Unlock()
 		return s.Info(), fmt.Errorf("%w: 当前状态 %s", ErrBusy, state)
 	case StateChecking:
-		s.mu.Unlock()
-		return s.Info(), nil
+		// 上一轮检查可能已因代际切换/调用方取消而中止，但尚未完成收尾：
+		// 允许接管，否则残留的 checking 会挡住新一代的自动检查。
+		if s.checkCtx == nil || !errors.Is(s.checkCtx.Err(), context.Canceled) {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 	}
 	if !manual && (!cfg.Auto || !IsRelease(s.opts.Version)) {
 		s.info.Manual = false
@@ -226,18 +297,19 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	if warn != "" {
 		s.info.Error = warn
 	}
+	prevState, prevErr := s.info.State, s.info.Error
 	s.setLocked(StateChecking, warn)
+	mySeq := s.info.Seq
+	s.checkSeq = mySeq
+	s.checkCtx = ctx
 	s.mu.Unlock()
 	if warn != "" {
 		// spec §6/§10.2：回退默认源也要写一行日志
 		s.log(warn)
 	}
 
-	// 检查请求总超时 10s（spec §7.2.2）
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	// X-RateLimit-Reset 只在响应头里；Doer 为 nil 时不包（让 Client 的 nil 检查照常生效）。
-	doer := s.opts.Doer
+	doer := withSameOriginRedirects(s.opts.Doer, src)
 	var rec *resetCapture
 	if doer != nil {
 		rec = &resetCapture{inner: doer}
@@ -246,6 +318,12 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	client := &Client{HTTP: doer, UserAgent: "sshore/" + s.opts.Version}
 	rel, err := client.Latest(ctx, src)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// 取消（代际切换/Shutdown/调用方取消）不是检查失败：不写 check-failed、
+			// 不写误导日志，并释放 checking 让新代可以继续。
+			s.abortCanceledCheck(mySeq, prevState, prevErr)
+			return s.Info(), nil
+		}
 		state, msg := StateCheckFailed, err.Error()
 		if errors.Is(err, ErrRateLimited) {
 			state = StateRateLimited
@@ -268,6 +346,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 		s.mu.Lock()
 		s.setLocked(state, msg)
 		s.mu.Unlock()
+		return s.Info(), nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		s.abortCanceledCheck(mySeq, prevState, prevErr)
 		return s.Info(), nil
 	}
 	// 拿到正常响应即清掉限流退避（否则旧的 reset 会永久挡住自动检查）。
@@ -343,8 +425,30 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	return s.Info(), nil
 }
 
+// abortCanceledCheck 收尾一次被取消的检查：仅当它还拥有 checking 时才恢复
+// 进入检查前的状态；若新检查已接管（seq 不同）则静默返回，绝不覆盖新代状态。
+func (s *Service) abortCanceledCheck(seq int64, prevState, prevErr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.checkSeq != seq {
+		return
+	}
+	s.checkSeq = 0
+	s.checkCtx = nil
+	if s.info.State != StateChecking {
+		return
+	}
+	if prevState == "" || prevState == StateChecking {
+		prevState = StateIdle
+	}
+	s.setLocked(prevState, prevErr)
+}
+
 // StartDownload 在 available / verify-failed / io-failed 上启动下载（重试路径）。
 func (s *Service) StartDownload(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	switch s.info.State {
 	case StateAvailable, StateVerifyFailed, StateIOFailed:
@@ -360,9 +464,18 @@ func (s *Service) StartDownload(ctx context.Context) error {
 	// 各自起一个 goroutine、用同一个 .part 互相 O_TRUNC（最终评审 I-1）。
 	// 置为 downloading 后重活全部交给 goroutine，失败路径由 failIO/failVerify 收敛。
 	s.info.Progress = 0
+	// cancelDL 必须在持锁状态下创建并保存：否则 StartDownload 返回后用户立刻
+	// Cancel/Shutdown 时 goroutine 还没跑到赋值点，取消会丢失（M8）。
+	ctx, cancel := context.WithCancel(ctx)
+	s.dlSeq++
+	seq := s.dlSeq
+	s.cancelDL = cancel
 	s.setLocked(StateDownloading, "")
 	s.mu.Unlock()
-	go s.download(ctx)
+	go func() {
+		defer cancel()
+		s.download(ctx, seq)
+	}()
 	return nil
 }
 
@@ -387,8 +500,11 @@ func lastResult(logPath string) string {
 //
 // 自检只读扫描；唯一允许的写操作是删除 RESULT=ok 的陈旧日志（spec §7.5）。
 func (s *Service) Init(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dir := filepath.Dir(s.opts.ExePath)
-	if plan, ok := ResumePending(dir, s.opts.Version); ok {
+	if plan, ok := ResumePending(s.opts.ExePath, s.opts.Version); ok {
 		ver, _ := ParsePendingName(filepath.Base(plan.Pending))
 		s.mu.Lock()
 		s.pending = plan
@@ -402,41 +518,108 @@ func (s *Service) Init(ctx context.Context) {
 	case res == "ok":
 		_ = os.Remove(logPath)
 	case strings.HasPrefix(res, "fail:"):
+		msg := "上次升级未完成（" + res + "）"
 		s.mu.Lock()
 		s.info.PendingLog = logPath
-		s.info.Error = "上次升级未完成（" + res + "）"
+		s.info.Error = msg
+		// 自检失败日志也必须推进 seq 并发事件，否则前端挂载后只看到旧的
+		// 快照/seq，诊断日志提示可能被迟到载荷覆盖或遗漏。
+		s.info.Seq++
+		payload := s.info
 		s.mu.Unlock()
+		if s.opts.Emit != nil {
+			go s.opts.Emit("update:state", payload)
+		}
 	}
-	go s.loop(ctx)
+	s.mu.Lock()
+	s.baseCtx = ctx
+	if !s.stopped {
+		s.startLoopLocked(ctx)
+	}
+	s.mu.Unlock()
 }
 
-// loop 负责首次延迟 5s 检查与后续轮询。
-// 注意：stopCh 会被 Reconfigure 替换，循环里必须每次持锁读一次本地副本，避免与替换竞争。
-func (s *Service) loop(ctx context.Context) {
+// startLoopLocked 创建新一代并取消旧代；调用方必须持有 s.mu。
+func (s *Service) startLoopLocked(parent context.Context) *loopGeneration {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if s.gen != nil {
+		s.gen.stop()
+	}
+	g := newLoopGeneration(parent)
+	s.gen = g
+	go s.loop(g)
+	return g
+}
+
+// initialDelay 返回首轮自动检查前的等待时长（默认 5s，测试可注入）。
+func (s *Service) initialDelay() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.firstDelay
+}
+
+// waitGeneration 等待一段时间，期间响应本代取消。返回 false 表示已被取消。
+func waitGeneration(g *loopGeneration, d time.Duration) bool {
+	if d <= 0 {
+		select {
+		case <-g.stopCh:
+			return false
+		case <-g.ctx.Done():
+			return false
+		default:
+			return true
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-g.stopCh:
+		return false
+	case <-g.ctx.Done():
+		return false
+	}
+}
+
+// loop 负责首次延迟检查与后续轮询。每一代只在入口捕获属于自己的 g，
+// 不再每轮重读共享 stopCh；reconfigure 期间旧代在任何等待/检查点都能退出。
+func (s *Service) loop(g *loopGeneration) {
+	defer g.finish()
 	cfg := s.opts.Config()
 	if !cfg.Auto || !IsRelease(s.opts.Version) {
 		return
 	}
-	stopCh := s.currentStop() // 持锁读：Reconfigure 会替换该字段，直接读会与写竞争（-race 会报）
-	select {
-	case <-time.After(5 * time.Second):
-	case <-stopCh:
+	if !waitGeneration(g, s.initialDelay()) {
 		return
 	}
-	s.autoCheck(ctx)
+	if g.ctx.Err() != nil {
+		return
+	}
+	s.autoCheck(g.ctx)
+	if g.ctx.Err() != nil {
+		return
+	}
 	if cfg.Interval <= 0 {
 		return
 	}
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
 	for {
-		stopCh := s.currentStop()
 		select {
 		case <-ticker.C:
-			s.autoCheck(ctx)
-		case <-stopCh:
+			if g.ctx.Err() != nil {
+				return
+			}
+			s.autoCheck(g.ctx)
+			if g.ctx.Err() != nil {
+				return
+			}
+		case <-g.stopCh:
 			return
-		case <-ctx.Done():
+		case <-g.ctx.Done():
 			return
 		}
 	}
@@ -479,10 +662,12 @@ func (s *Service) Reconfigure() {
 		s.mu.Unlock()
 		return
 	}
-	close(s.stopCh)
-	s.stopCh = make(chan struct{})
+	parent := s.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	s.startLoopLocked(parent)
 	s.mu.Unlock()
-	go s.loop(context.Background())
 }
 
 // Shutdown 停掉调度与在飞下载。
@@ -496,31 +681,37 @@ func (s *Service) Shutdown() {
 	if s.cancelDL != nil {
 		s.cancelDL()
 	}
-	close(s.stopCh)
+	if s.gen != nil {
+		s.gen.stop()
+	}
 	s.mu.Unlock()
-}
-
-// currentStop 在锁内读 stopCh：Reconfigure 会替换该字段，直接读会与写竞争（-race 会报）。
-func (s *Service) currentStop() chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.stopCh
 }
 
 // download 执行下载 → 校验 → 解包 → sidecar → ready。
-func (s *Service) download(ctx context.Context) {
+func (s *Service) download(ctx context.Context, seq uint64) {
 	s.mu.Lock()
 	rel := s.rel
 	plan := PlanFor(s.opts.Goos, s.opts.ExePath, s.opts.Version, rel.Tag, 0, DefaultWait)
-	// downloading 已由 StartDownload 在持锁状态下置好（I-1）；这里只做 IO 准备。
-	ctx, cancel := context.WithCancel(ctx)
-	s.cancelDL = cancel
+	src := strings.TrimSpace(s.info.Source)
+	hook := s.beforeDownload
+	tempBase := s.tempBase
 	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	defer func() {
 		s.mu.Lock()
-		s.cancelDL = nil
+		if s.dlSeq == seq {
+			s.cancelDL = nil
+		}
 		s.mu.Unlock()
 	}()
+	// 取消可能在 goroutine 启动前就已发生：StartDownload 已在持锁状态下创建并
+	// 保存 cancelDL，因此立即 Cancel/Shutdown 能取消；这里直接回到可重试状态。
+	if errors.Is(ctx.Err(), context.Canceled) {
+		s.finishCanceledDownload()
+		return
+	}
 
 	// 错误收敛必须在释放 s.mu 之后：failIO/failVerify 内部会再次加锁，持锁调用会自死锁。
 	archiveAsset, err := PickArchive(rel, s.opts.Goos, s.opts.Goarch)
@@ -557,8 +748,24 @@ func (s *Service) download(ctx context.Context) {
 		return
 	}
 
-	client := &Client{HTTP: s.opts.Doer, UserAgent: "sshore/" + s.opts.Version}
-	part := filepath.Join(os.TempDir(), fmt.Sprintf("sshore-update-%d.part", os.Getpid()))
+	if src == "" {
+		src, _ = s.resolveSource()
+	}
+	doer := withSameOriginRedirects(s.opts.Doer, src)
+	client := &Client{HTTP: doer, UserAgent: "sshore/" + s.opts.Version}
+	// 私有临时目录：不再使用可预测的 /tmp/sshore-update-<pid>.part；目录 0700，
+	// 归档由 Client.Download 以 O_EXCL 创建，避免符号链接与竞态替换。
+	base := tempBase
+	if base == "" {
+		base = os.TempDir()
+	}
+	partDir, err := os.MkdirTemp(base, "sshore-update-")
+	if err != nil {
+		_ = s.failIO(err, "")
+		return
+	}
+	defer os.RemoveAll(partDir)
+	part := filepath.Join(partDir, "archive.part")
 	err = client.Download(ctx, archiveAsset.URL, part, DownloadOpt{
 		IdleTimeout: 30 * time.Second,
 		Throttle:    200 * time.Millisecond,
@@ -576,22 +783,21 @@ func (s *Service) download(ctx context.Context) {
 		},
 	})
 	if err != nil {
-		_ = os.Remove(part)
 		if errors.Is(err, context.Canceled) {
 			// 用户取消：删半截文件、回 available（spec §7.3.6），不算失败
-			s.mu.Lock()
-			s.info.Progress = 0
-			s.setLocked(StateAvailable, "")
-			s.mu.Unlock()
+			s.finishCanceledDownload()
 			return
 		}
 		_ = s.failIO(err, "")
 		return
 	}
-	defer os.Remove(part)
 
-	csBytes, err := fetchBytes(ctx, s.opts.Doer, csAsset.URL, 1<<20)
+	csBytes, err := fetchBytes(ctx, doer, csAsset.URL, 1<<20)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			s.finishCanceledDownload()
+			return
+		}
 		_ = s.failIO(err, "")
 		return
 	}
@@ -613,19 +819,24 @@ func (s *Service) download(ctx context.Context) {
 		_ = s.failIO(err, "")
 		return
 	}
+	// ExtractBinary 成功后若后续步骤失败，只清理本次落盘的 pending（不碰旧文件）。
+	cleanupPending := func() { _ = os.Remove(plan.Pending) }
 	st, err := os.Stat(plan.Pending)
 	if err != nil {
+		cleanupPending()
 		_ = s.failIO(err, "")
 		return
 	}
 	plan.Size = st.Size()
 	fileHash, err := FileSHA256(plan.Pending)
 	if err != nil {
+		cleanupPending()
 		_ = s.failIO(err, "")
 		return
 	}
 	line := fileHash + "  " + filepath.Base(plan.Pending) + "\n"
-	if err := os.WriteFile(plan.Sidecar, []byte(line), 0o600); err != nil {
+	if err := writeFileAtomic(plan.Sidecar, []byte(line), 0o600); err != nil {
+		cleanupPending()
 		_ = s.failIO(err, "")
 		return
 	}
@@ -634,6 +845,14 @@ func (s *Service) download(ctx context.Context) {
 	s.info.ReadyPath = plan.Pending
 	s.info.Progress = 100
 	s.setLocked(StateReady, "")
+	s.mu.Unlock()
+}
+
+// finishCanceledDownload 收敛用户取消/关机取消的下载：清进度并回 available。
+func (s *Service) finishCanceledDownload() {
+	s.mu.Lock()
+	s.info.Progress = 0
+	s.setLocked(StateAvailable, "")
 	s.mu.Unlock()
 }
 
@@ -654,7 +873,16 @@ func fetchBytes(ctx context.Context, d Doer, rawURL string, limit int64) ([]byte
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("拉取 %s 失败：HTTP %d", rawURL, resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, limit))
+	// 多读 1 字节判断是否超限：旧实现 LimitReader 静默截断，超大校验文件会被
+	// 当成截断内容解析，错误信息误导。
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("拉取 %s 失败：响应超过大小上限 %d 字节", rawURL, limit)
+	}
+	return data, nil
 }
 
 // CancelDownload 取消在飞下载（幂等）。
@@ -672,9 +900,12 @@ func (s *Service) CancelDownload() bool {
 // SkipVersion 记录「跳过此版本」；只经 Save 写配置（避免前端全量回写把它清掉）。
 func (s *Service) SkipVersion(v string) error {
 	s.mu.Lock()
-	if s.info.State == StateApplying {
+	switch s.info.State {
+	case StateAvailable, StateSkipped:
+	default:
+		state := s.info.State
 		s.mu.Unlock()
-		return ErrBusy
+		return fmt.Errorf("%w: 当前状态 %s 不能跳过版本", ErrBusy, state)
 	}
 	s.mu.Unlock()
 	cfg := s.opts.Config()
@@ -685,10 +916,19 @@ func (s *Service) SkipVersion(v string) error {
 		}
 	}
 	s.mu.Lock()
-	s.info.Skipped = true
-	s.setLocked(StateSkipped, "")
-	s.mu.Unlock()
-	return nil
+	// 保存配置期间状态可能已被下载/应用推进：只有仍可跳过时才落 skipped，
+	// 避免把 downloading/ready/applying 覆盖回 skipped。
+	switch s.info.State {
+	case StateAvailable, StateSkipped:
+		s.info.Skipped = true
+		s.setLocked(StateSkipped, "")
+		s.mu.Unlock()
+		return nil
+	default:
+		state := s.info.State
+		s.mu.Unlock()
+		return fmt.Errorf("%w: 当前状态 %s 不能跳过版本", ErrBusy, state)
+	}
 }
 
 // ClearSkipped 清掉「跳过此版本」并立刻重查（spec §7.1/§12.1）。
@@ -697,6 +937,14 @@ func (s *Service) SkipVersion(v string) error {
 // Check 开头的 checking 守卫会直接短路返回，导致这次取消跳过既不发请求、
 // 状态又永久停在 checking。
 func (s *Service) ClearSkipped() error {
+	s.mu.Lock()
+	switch s.info.State {
+	case StateApplying, StateDownloading, StateReady, StateChecking:
+		state := s.info.State
+		s.mu.Unlock()
+		return fmt.Errorf("%w: 当前状态 %s 不能取消跳过", ErrBusy, state)
+	}
+	s.mu.Unlock()
 	cfg := s.opts.Config()
 	cfg.Skipped = ""
 	if s.opts.Save != nil {
@@ -711,20 +959,28 @@ func (s *Service) ClearSkipped() error {
 	return err
 }
 
-// DiscardPending 删除待安装文件与 sidecar（applying 时拒绝）。
+// DiscardPending 删除待安装文件与 sidecar。
+//
+// 只允许在持有/已落盘 pending 的终态（ready / verify-failed / io-failed）执行；
+// 删除与状态转移在同一临界区完成：ApplyAndRestart/StartDownload 的守卫也走
+// s.mu，因此不可能在删除半途切进 applying/downloading，也不会把进行中的状态
+// 覆盖回 available（新发现 #1）。
 func (s *Service) DiscardPending() error {
 	s.mu.Lock()
-	if s.info.State == StateApplying {
-		s.mu.Unlock()
-		return ErrBusy
+	defer s.mu.Unlock()
+	switch s.info.State {
+	case StateReady, StateVerifyFailed, StateIOFailed:
+	default:
+		return fmt.Errorf("%w: 当前状态 %s 不能丢弃待安装文件", ErrBusy, s.info.State)
+	}
+	if s.discardHook != nil {
+		s.discardHook()
 	}
 	plan := s.pending
-	s.mu.Unlock()
 	if plan.Pending != "" {
 		_ = os.Remove(plan.Pending)
 		_ = os.Remove(plan.Sidecar)
 	}
-	s.mu.Lock()
 	s.pending = Plan{}
 	s.info.ReadyPath = ""
 	s.info.Progress = 0
@@ -737,7 +993,6 @@ func (s *Service) DiscardPending() error {
 	} else {
 		s.setLocked(StateIdle, "")
 	}
-	s.mu.Unlock()
 	return nil
 }
 
@@ -801,9 +1056,33 @@ func (s *Service) ApplyAndRestart(ctx context.Context) error {
 		s.log("取排他锁失败：" + err.Error())
 		return s.failIO(ErrLocked, "")
 	}
-	defer release()
+	// 成功路径不释放 OS 锁：锁由主进程退出时内核自动释放，配合 .sshore-update.owner
+	// 的 handoff/script 记录覆盖「主进程已退出、脚本尚未完成」的窗口（H10）。
+	// 失败路径必须清理本次启动的脚本、owner 记录并释放锁，否则会卡住下一次升级。
+	launchedPID := 0
+	started := false
+	defer func() {
+		if started {
+			return
+		}
+		if launchedPID > 0 {
+			if err := killPID(launchedPID); err != nil {
+				s.log("清理升级脚本失败：" + err.Error())
+			}
+		}
+		clearOwner(plan.ExeDir)
+		release()
+	}()
 
-	// ⑤ 写脚本 + 分离启动
+	// ⑤ 先写 handoff owner 记录，再写脚本并启动：任何时刻崩溃，新 Acquire 都能
+	// 按 owner 记录（PID 存活 / deadline）判断交接是否仍在进行。
+	if err := writeOwner(plan.ExeDir, ownerRecord{
+		State:    ownerStateHandoff,
+		PID:      os.Getpid(),
+		Deadline: s.now().Add(plan.Wait + ownerGrace),
+	}); err != nil {
+		return s.failIO(fmt.Errorf("写入升级交接记录失败：%w", err), "")
+	}
 	body, err := ScriptBytes(s.opts.Goos)
 	if err != nil {
 		return s.failIO(err, "")
@@ -813,7 +1092,7 @@ func (s *Service) ApplyAndRestart(ctx context.Context) error {
 	if s.opts.Goos == "windows" {
 		mode = 0o644
 	}
-	if err := os.WriteFile(scriptPath, body, mode); err != nil {
+	if err := writeFileAtomic(scriptPath, body, mode); err != nil {
 		return s.failIO(err, "")
 	}
 	launch := s.opts.Launch
@@ -827,10 +1106,25 @@ func (s *Service) ApplyAndRestart(ctx context.Context) error {
 	} else {
 		args = ScriptArgs(plan, pid)
 	}
-	if err := launch(s.opts.Goos, scriptPath, args, env); err != nil {
+	scriptPID, err := launch(s.opts.Goos, scriptPath, args, env)
+	if err != nil {
 		return s.failIO(err, "")
 	}
-	// applying 已在守卫临界区置好（I-1），这里脚本已成功分离启动，直接返回。
+	if scriptPID <= 0 {
+		return s.failIO(errors.New("升级脚本未返回有效 PID"), "")
+	}
+	launchedPID = scriptPID
+	// 启动后把 owner 推进到 script 状态：此后判活依据是脚本 PID；脚本完成/死亡
+	// 后下一次 Acquire 会清理该记录并成功。
+	if err := writeOwner(plan.ExeDir, ownerRecord{
+		State:    ownerStateScript,
+		PID:      scriptPID,
+		Deadline: s.now().Add(plan.Wait + ownerGrace),
+	}); err != nil {
+		return s.failIO(fmt.Errorf("写入升级脚本交接记录失败：%w", err), "")
+	}
+	started = true
+	// applying 已在守卫临界区置好（I-1）；脚本已分离启动，锁与 owner 有意保留。
 	return nil
 }
 
@@ -864,4 +1158,65 @@ func readSidecar(path string) (string, error) {
 		return h, nil
 	}
 	return "", fmt.Errorf("sidecar 为空")
+}
+
+// withSameOriginRedirects 为 *http.Client 副本安装 CheckRedirect：重定向目标必须
+// 仍满足 SameOrigin(source, target)，防止资产/校验文件被 302 到不受信主机（M8）。
+// 非 *http.Client 的注入 Doer 原样返回（测试用 doerFunc 不走重定向）。
+func withSameOriginRedirects(d Doer, source string) Doer {
+	c, ok := d.(*http.Client)
+	if !ok || c == nil {
+		return d
+	}
+	cp := *c
+	prev := c.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("重定向次数过多")
+		}
+		if prev != nil {
+			if err := prev(req, via); err != nil {
+				return err
+			}
+		}
+		if !SameOrigin(source, req.URL.String()) {
+			return fmt.Errorf("重定向目标不在受信主机集合内：%s", req.URL.Host)
+		}
+		return nil
+	}
+	return &cp
+}
+
+// writeFileAtomic 以「同目录独占临时文件 + rename」原子写文件；失败只清理本次
+// 临时文件，绝不留下半成品，也不写穿目标路径上的符号链接。
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	fail := func(e error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return e
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

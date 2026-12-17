@@ -29,14 +29,24 @@ func skipOnWindowsHost(t *testing.T) {
 // TestValidateRemoteRelWindowsRejects：goos=windows 时危险分量必须被拒。
 func TestValidateRemoteRelWindowsRejects(t *testing.T) {
 	for _, rel := range []string{
-		`..\..\evil`, // 单个 POSIX 名含反斜杠 + .. 跳转
-		`a\b`,        // 反斜杠会被 Windows 当分隔符
-		"a/../b",     // .. 分量
-		"..",         // 纯 ..
-		"a/./b",      // . 分量
-		"C:evil",     // 盘符相对路径
-		"a:b",        // 冒号（ADS/盘符）
-		"a\x01b",     // 控制字符
+		`..\..\evil`,   // 单个 POSIX 名含反斜杠 + .. 跳转
+		`a\b`,          // 反斜杠会被 Windows 当分隔符
+		"a/../b",       // .. 分量
+		"..",           // 纯 ..
+		"a/./b",        // . 分量
+		"C:evil",       // 盘符相对路径
+		"a:b",          // 冒号（ADS/盘符）
+		"a\x01b",       // 控制字符
+		"sub/.. /x",    // 尾随空格的 ..（H4：Win32 会剥离空格）
+		"sub/foo./x",   // 尾随点
+		".. .",         // 尾随点与空格
+		"CON",          // 保留设备名
+		"sub/NUL.txt",  // 带扩展名的保留设备名
+		"sub/COM1.log", // COM 设备名
+		"sub/a<b>",     // 非法字符
+		"sub/a|b",
+		"sub/a?b",
+		"sub/a*b",
 	} {
 		if err := validateRemoteRel(rel, "windows"); err == nil {
 			t.Fatalf("goos=windows 应拒绝 %q", rel)
@@ -46,7 +56,7 @@ func TestValidateRemoteRelWindowsRejects(t *testing.T) {
 
 // TestValidateRemoteRelLinuxAllowsBackslash：goos=linux 时含反斜杠的合法名不受影响。
 func TestValidateRemoteRelLinuxAllowsBackslash(t *testing.T) {
-	for _, rel := range []string{`a\b`, `..\..\evil`, "a/b", "normal.txt"} {
+	for _, rel := range []string{`a\b`, `..\..\evil`, "a/b", "normal.txt", "sub/.. /x", "sub/NUL.txt", "sub/a*b"} {
 		if err := validateRemoteRel(rel, "linux"); err != nil {
 			t.Fatalf("goos=linux 不应拒绝合法名 %q: %v", rel, err)
 		}
@@ -146,5 +156,45 @@ func TestGetTreeLinuxAllowsBackslashNames(t *testing.T) {
 	}
 	if b, rerr := os.ReadFile(filepath.Join(dst, name)); rerr != nil || string(b) != "OK" {
 		t.Fatalf("下载内容不对: err=%v content=%q", rerr, string(b))
+	}
+}
+
+// H4：goos=windows 时，尾随空格/点分量与保留设备名必须让整项 GetTree fail-fast，
+// 绝不把文件写到目标目录之外或创建 Windows 设备名文件。Linux 上同名合法文件照常下载。
+func TestGetTreeRejectsWindowsTrailingAndReservedNames(t *testing.T) {
+	skipOnWindowsHost(t)
+	for _, tc := range []struct {
+		name string
+		file string
+	}{
+		{"trailing space dots", ".. "},
+		{"reserved device", "NUL.txt"},
+		{"COM device", "COM1.log"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remoteRoot, dst := t.TempDir(), t.TempDir()
+			srcDir := filepath.Join(remoteRoot, "src")
+			if err := os.MkdirAll(srcDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(srcDir, tc.file), []byte("EVIL"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			orig := transferGOOS
+			transferGOOS = "windows"
+			t.Cleanup(func() { transferGOOS = orig })
+
+			g := backendForTestServer(t, remoteRoot)
+			err := g.GetTree(TransferRequest{ID: "h4-" + tc.name, Host: "h", Remote: "src", Local: dst, Atomic: true}, nil)
+			if err == nil {
+				t.Fatalf("goos=windows 时必须拒绝危险文件名 %q", tc.file)
+			}
+			if !strings.Contains(err.Error(), tc.file) {
+				t.Fatalf("错误必须指明问题文件名 %q，got %v", tc.file, err)
+			}
+			if _, serr := os.Stat(filepath.Join(filepath.Dir(dst), tc.file)); !os.IsNotExist(serr) {
+				t.Fatalf("危险名不得写到目标目录之外: stat err=%v", serr)
+			}
+		})
 	}
 }

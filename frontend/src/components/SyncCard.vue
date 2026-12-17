@@ -11,6 +11,8 @@ const props = defineProps({
   rule: { type: Object, required: true },
   state: { type: String, default: 'stopped' },
   stats: { type: Object, default: () => ({}) },
+  // 日志过滤作用域（与 LogPanel 的 scope 对应）；缺省 '' 走 store 的 legacy 字段。
+  logScope: { type: String, default: '' },
 })
 const emit = defineEmits(['edit', 'remove', 'log', 'conflicts', 'confirmDeletes', 'changed'])
 
@@ -26,7 +28,7 @@ const pending = computed(() => deleteSummary(props.stats))
 const canRetry = computed(() => retryable(props.stats))
 const sourceMissing = computed(() => !!props.stats.SourceMissing)
 const conflicts = computed(() => Number(props.stats.Conflicts) || 0)
-const logOn = computed(() => logStore.filterSource === props.rule.id)
+const logOn = computed(() => logStore.sourceFor(props.logScope) === props.rule.id)
 
 // 启停失败写入日志面板（同步视图可见）而不是冒泡成全局 fatal，并照常刷新。
 // S7：source_id 必须是规则 id —— 卡片的「日志」按钮按规则 id 过滤；写成恒定的

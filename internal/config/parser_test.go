@@ -498,3 +498,45 @@ func TestEnumerateHostsDetailedNilRunnerUsesDefaultSSH_G(t *testing.T) {
 		t.Fatalf("enrichment via default runner wrong: %+v", hosts[0])
 	}
 }
+
+// M7：defaultSSHGRun 必须拒绝 '-' 开头 alias（防 ssh 选项注入），且不执行任何
+// 子进程；空白/控制字符 alias 同样拒绝。
+func TestDefaultSSHGRunRejectsUnsafeAlias(t *testing.T) {
+	for _, alias := range []string{"-oProxyCommand=evil", "-G", "", "bad host", "bad\nhost"} {
+		if out, err := defaultSSHGRun(alias); err == nil {
+			t.Fatalf("alias %q 必须被拒绝，got out=%q", alias, out)
+		}
+	}
+}
+
+// M7：defaultSSHGRun 走 osutil 的 CtxRunner（经 SSHORE_SSH_PATH 注入 shim 验证）：
+// 参数是 "-G <alias>"，非 0 退出码必须转成错误（让上层静默回退库值）。
+func TestDefaultSSHGRunExecutesViaOsutil(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shim 依赖 POSIX shell")
+	}
+	dir := t.TempDir()
+	shim := filepath.Join(dir, "ssh-shim")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"-G\" ] && [ \"$2\" = \"prod-db\" ]; then\n" +
+		"  printf 'user alice\\nhostname real\\nport 2222\\n'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"printf 'bad args\\n' >&2\n" +
+		"exit 3\n"
+	if err := os.WriteFile(shim, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSHORE_SSH_PATH", shim)
+	out, err := defaultSSHGRun("prod-db")
+	if err != nil {
+		t.Fatalf("defaultSSHGRun(prod-db): %v", err)
+	}
+	if !strings.Contains(out, "hostname real") {
+		t.Fatalf("shim 输出未返回: %q", out)
+	}
+	// 非 0 退出必须返回错误（旧 exec.Cmd.Output 语义），不能当作成功结果。
+	if _, err := defaultSSHGRun("other-host"); err == nil {
+		t.Fatal("ssh -G 非 0 退出必须返回错误")
+	}
+}

@@ -216,3 +216,47 @@ func TestExtractBinaryZipSkipsUnrelatedSymlink(t *testing.T) {
 		t.Fatalf("zip 提取错误: %q", got)
 	}
 }
+
+// M8 回归：重试解包失败绝不得删除已存在的可用 pending（dest）；只清理本次临时文件。
+func TestExtractBinaryFailurePreservesExistingDest(t *testing.T) {
+	tarBad := makeTarGz(t, map[string]struct {
+		body []byte
+		link byte
+		mode int64
+	}{"README.md": {[]byte("doc"), tar.TypeReg, 0o644}})
+	var zbuf bytes.Buffer
+	zw := zip.NewWriter(&zbuf)
+	w, _ := zw.Create("README.md")
+	_, _ = w.Write([]byte("doc"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		data []byte
+		goos string
+	}{
+		{"tar.gz 无目标", tarBad, "linux"},
+		{"zip 无目标", zbuf.Bytes(), "windows"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			arc := writeTemp(t, c.data, "bad.archive")
+			dir := t.TempDir()
+			dest := filepath.Join(dir, "sshore.v0.7.0")
+			if err := os.WriteFile(dest, []byte("OLD-PENDING"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := ExtractBinary(arc, c.goos, dest); err == nil {
+				t.Fatal("归档缺少目标二进制必须报错")
+			}
+			got, err := os.ReadFile(dest)
+			if err != nil || string(got) != "OLD-PENDING" {
+				t.Fatalf("失败后必须保留已存在 dest，got %q err=%v", got, err)
+			}
+			if names := dirEntries(t, dir); len(names) != 1 || names[0] != "sshore.v0.7.0" {
+				t.Fatalf("失败后不得留下临时文件: %v", names)
+			}
+		})
+	}
+}

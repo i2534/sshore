@@ -160,6 +160,9 @@ func (c *Ctrl) CleanupParts() {
 //  2. batch 回退分支（见 Ctrl.Probe）的残留 —— 挂死的 batch 子进程（cmd.Run() 无超时）
 //     本身靠 ssh 自身的超时回收，本轮不为 legacy 后端改 runner 装配（规格 R8）。
 func (g *GoBackend) Probe(ctx context.Context, host, user string) bool {
+	if validateHostAlias(host) != nil {
+		return false
+	}
 	return g.pool.Probe(ctx, host, user)
 }
 

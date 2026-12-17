@@ -24,6 +24,26 @@ describe('log store ring buffer', () => {
     expect(s.filtered.length).toBe(1)
   })
 
+  it('按视图 scope 隔离过滤状态：转发页的过滤不影响同步页/SFTP 页', () => {
+    const s = useLogStore()
+    s.setFilterSource('forward', 'tun-1')
+    s.setFilterLevel('forward', 'error')
+    s.setFilterSource('sync', 'rule-1')
+    expect(s.sourceFor('forward')).toBe('tun-1')
+    expect(s.levelFor('forward')).toBe('error')
+    expect(s.sourceFor('sync')).toBe('rule-1')
+    expect(s.levelFor('sync')).toBe('')
+    expect(s.sourceFor('sftp')).toBe('')
+    // 无 scope 的旧调用仍走 legacy 字段
+    s.setFilterSource('', 'legacy')
+    expect(s.filterSource).toBe('legacy')
+    expect(s.sourceFor('sftp')).toBe('')
+    // toggle 基于本 scope 的当前值，不串台
+    s.toggleFilterSource('sync', 'rule-1')
+    expect(s.sourceFor('sync')).toBe('')
+    expect(s.sourceFor('forward')).toBe('tun-1')
+  })
+
   it('clear empties logs', () => {
     const s = useLogStore()
     s.add({ source_id: 'a', level: 'info', message: 'x' })

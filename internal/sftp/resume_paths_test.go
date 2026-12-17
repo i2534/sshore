@@ -787,7 +787,7 @@ func TestGoBackendPutResumeRefusesAnchorForOtherDestination(t *testing.T) {
 	if err := os.WriteFile(local, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	const part = "shared.part"
+	const part = "dstB.bin" + PartMarker + "m1d-abcdef"
 	const offset = int64(2000)
 	if err := os.WriteFile(filepath.Join(remoteRoot, part), bytes.Repeat([]byte("X"), int(offset)), 0600); err != nil {
 		t.Fatal(err)

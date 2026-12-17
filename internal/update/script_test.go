@@ -43,9 +43,26 @@ func TestScriptBytesAreSafeAndLFOnly(t *testing.T) {
 			t.Errorf("update.cmd 不得出现 %q", banned)
 		}
 	}
-	for _, want := range []string{"SSHORE_PENDING", "RESULT=ok", "enabledelayedexpansion"} {
+	for _, want := range []string{"SSHORE_PENDING", "RESULT=ok", "disabledelayedexpansion", "OLDPIDS"} {
 		if !strings.Contains(string(cmd), want) {
 			t.Errorf("update.cmd 缺少 %q", want)
+		}
+	}
+	// 路径含 ! 时 delayed expansion 会吞掉/展开变量：脚本必须保持关闭，且代码行
+	//（非 rem 注释）不得出现 ! 变量引用。
+	for i, line := range strings.Split(string(cmd), "\n") {
+		trimmed := strings.TrimSpace(strings.ToLower(line))
+		if strings.HasPrefix(trimmed, "rem ") || trimmed == "rem" {
+			continue
+		}
+		if strings.Contains(line, "!") {
+			t.Errorf("update.cmd 第 %d 行使用了 !（delayed expansion 必须保持关闭）: %s", i+1, line)
+		}
+	}
+	// 无 v 备份清理与按 PID 增量判活的关键结构（Linux 上无法真跑 cmd，做结构门禁）。
+	for _, want := range []string{"%CD%\\sshore.*", "tokens=2 delims=,", ":check_pid"} {
+		if !strings.Contains(string(cmd), want) {
+			t.Errorf("update.cmd 缺少关键结构 %q", want)
 		}
 	}
 	// update.cmd 必须纯 ASCII（2026-10-12 Windows 真机定位）：cmd.exe 用控制台代码页解码
@@ -189,6 +206,14 @@ func TestScriptArgsValidation(t *testing.T) {
 					"--log", p.LogPath,
 					"--wait", "30",
 				}
+			},
+		},
+		{
+			name:    "选项缺少取值",
+			wantErr: "ERR=参数 --pid 缺少取值",
+			args: func(t *testing.T, p Plan) []string {
+				// --log 先给，缺参发生在解析阶段；fail 必须写协议日志并退 2。
+				return []string{"--log", p.LogPath, "--pid"}
 			},
 		},
 	}

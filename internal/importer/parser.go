@@ -122,6 +122,16 @@ func splitSpec(spec string) []string {
 	return parts
 }
 
+// bareHost 剥离 IPv6 字面量的外层方括号（H6）：导入结果统一存裸地址
+// （"::1"），与 forward.CheckLocalPort / BuildArgs 的归一化对称，避免
+// "[::1]" 被再次 JoinHostPort 成 "[[::1]]:port" 或拼出非法 -L spec。
+func bareHost(h string) string {
+	if len(h) >= 2 && h[0] == '[' && h[len(h)-1] == ']' {
+		return h[1 : len(h)-1]
+	}
+	return h
+}
+
 func buildTunnels(argv []string, host, hostUser string) ([]config.Tunnel, error) {
 	proxyJump := ""
 	user := ""
@@ -192,7 +202,7 @@ func makeTunnel(flag, spec, host, jump, user string, port int) (config.Tunnel, e
 			}
 			t.ListenPort = p
 		} else {
-			t.ListenBind = parts[0]
+			t.ListenBind = bareHost(parts[0])
 			p, err := parsePort(parts[1])
 			if err != nil {
 				return t, err
@@ -208,20 +218,20 @@ func makeTunnel(flag, spec, host, jump, user string, port int) (config.Tunnel, e
 			return t, err
 		}
 		t.ListenPort = lp
-		t.TargetHost = parts[1]
+		t.TargetHost = bareHost(parts[1])
 		tp, err := parsePort(parts[2])
 		if err != nil {
 			return t, err
 		}
 		t.TargetPort = tp
 	case 4: // bind:port:host:port
-		t.ListenBind = parts[0]
+		t.ListenBind = bareHost(parts[0])
 		lp, err := parsePort(parts[1])
 		if err != nil {
 			return t, err
 		}
 		t.ListenPort = lp
-		t.TargetHost = parts[2]
+		t.TargetHost = bareHost(parts[2])
 		tp, err := parsePort(parts[3])
 		if err != nil {
 			return t, err

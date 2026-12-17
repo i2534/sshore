@@ -64,21 +64,19 @@ func BuildArgs(t config.Tunnel) []string {
 	if t.User != "" {
 		args = append(args, "-l", t.User)
 	}
-	// IPv6 字面量 bind 按 ssh 语法加方括号（含 ':' 即视为 IPv6 字面量；
-	// 已带括号的输入不重复包裹）。IPv4/空 bind 行为逐字不变。
-	bind := t.ListenBind
-	if strings.Contains(bind, ":") && !strings.HasPrefix(bind, "[") {
-		bind = "[" + bind + "]"
-	}
+	// IPv6 字面量 bind/target 按 ssh 语法加方括号（含 ':' 即视为 IPv6 字面量；
+	// 已带括号的输入不重复包裹）。IPv4/空地址行为逐字不变。H6：目标主机
+	// 同样需要方括号，否则手工填 TargetHost="::1" 会拼出非法 -L spec。
+	bind := bracketHostForSSH(t.ListenBind)
 	fwd := fmt.Sprintf("%s:%d", bind, t.ListenPort)
 	switch t.Mode {
 	case "dynamic":
 		args = append(args, "-D", fwd)
 	case "remote":
-		fwd += fmt.Sprintf(":%s:%d", t.TargetHost, t.TargetPort)
+		fwd += fmt.Sprintf(":%s:%d", bracketHostForSSH(t.TargetHost), t.TargetPort)
 		args = append(args, "-R", fwd)
 	default: // local
-		fwd += fmt.Sprintf(":%s:%d", t.TargetHost, t.TargetPort)
+		fwd += fmt.Sprintf(":%s:%d", bracketHostForSSH(t.TargetHost), t.TargetPort)
 		args = append(args, "-L", fwd)
 	}
 	if t.ProxyJump != "" {
@@ -149,13 +147,6 @@ func levelFor(s State) string {
 	return "info"
 }
 
-func (c *Ctrl) setState(id string, s State) {
-	c.mu.Lock()
-	c.procs[id] = &process{state: s}
-	c.mu.Unlock()
-	c.emitEvent(id, levelFor(s), string(s))
-}
-
 func (c *Ctrl) State(sourceID string) State {
 	c.mu.Lock()
 	p, ok := c.procs[sourceID]
@@ -183,26 +174,28 @@ func (c *Ctrl) States() map[string]string {
 }
 
 func (c *Ctrl) Start(t config.Tunnel) error {
-	// H4: 已有存活进程时直接拒绝，绝不替换 map 条目——替换会丢弃正在运行
-	// 的进程句柄，导致其永远无法 Stop、端口持续被占。
+	// H7：检查 + 占位必须在同一个临界区完成。
+	// 旧实现先检查再解锁、验证/构造 entry 后重新加锁直接覆盖 c.procs[t.ID]；
+	// 并发 Start 都能通过检查，后写者覆盖前者的 entry，使前者的 ssh 进程成为
+	// 无法 Stop/OnShutdown 的孤儿。connecting 态（proc 尚未 spawn）同样视为占用，
+	// 这样"首个临界区占位"对并发 Start 是原子可见的。
 	c.mu.Lock()
 	if p, ok := c.procs[t.ID]; ok {
 		p.mu.Lock()
-		live := p.proc != nil && (p.state == StateConnecting || p.state == StateConnected)
+		occupied := p.state == StateConnecting || p.state == StateConnected
 		p.mu.Unlock()
-		if live {
+		if occupied {
 			c.mu.Unlock()
 			return fmt.Errorf("tunnel already running: %s", t.ID)
 		}
 	}
-	c.mu.Unlock()
-
 	if err := ValidateTunnel(t); err != nil {
-		c.setState(t.ID, StateError)
+		// 校验失败：在锁内写入 error 状态（运行中的 entry 上面已拒绝，不会被覆盖）。
+		c.procs[t.ID] = &process{state: StateError}
+		c.mu.Unlock()
+		c.emitEvent(t.ID, "error", string(StateError))
 		return fmt.Errorf("%s: %s", t.Name, err)
 	}
-
-	c.mu.Lock()
 	entry := &process{
 		state:        StateConnecting,
 		cancel:       make(chan struct{}),
@@ -216,8 +209,27 @@ func (c *Ctrl) Start(t config.Tunnel) error {
 	proc, err := c.trySpawn(t)
 	if err != nil {
 		msg := classifyError(osutil.Outcome{Stderr: err.Error(), ExitCode: -1})
-		c.setState(t.ID, StateError)
-		c.emitEvent(t.ID, "error", msg)
+		// 失败路径核对 entry 身份：spawn 期间 Stop/OnShutdown 会原地把状态置为
+		// stopped（cancel 置 nil），外部也可能替换条目。只有仍是本次占位且
+		// 尚未被停止的 entry 才写 error，绝不覆盖别人的条目或让已停止的隧道复活。
+		updated := false
+		c.mu.Lock()
+		if cur, ok := c.procs[t.ID]; ok && cur == entry {
+			entry.mu.Lock()
+			if entry.cancel != nil {
+				close(entry.cancel)
+				entry.cancel = nil
+				entry.state = StateError
+				entry.proc = nil
+				entry.lastErr = msg
+				updated = true
+			}
+			entry.mu.Unlock()
+		}
+		c.mu.Unlock()
+		if updated {
+			c.emitEvent(t.ID, "error", msg)
+		}
 		return fmt.Errorf("%s: %s", t.Name, msg)
 	}
 

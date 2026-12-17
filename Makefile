@@ -84,7 +84,7 @@ vet:
 
 ## Format Go code (gofmt -s), excluding vendor/build output.
 fmt:
-	gofmt -s -w $$(find . -name '*.go' -not -path './vendor/*' -not -path '*/build/*' -not -path './node_modules/*')
+	$(GO) list -f '{{range .GoFiles}}{{$$.Dir}}/{{.}} {{end}}{{range .TestGoFiles}}{{$$.Dir}}/{{.}} {{end}}{{range .XTestGoFiles}}{{$$.Dir}}/{{.}} {{end}}' ./... | xargs -r gofmt -s -w
 
 ## Run e2e script (throwaway local sshd; needs /usr/sbin/sshd, ssh-keygen, python3).
 e2e:

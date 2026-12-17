@@ -93,4 +93,17 @@ describe('TransferQueue.vue 生产渲染（SSR）', () => {
     const html = await render([row()])
     expect(html).toContain('class="queue"')
   })
+
+  it('排队未派发项：显示「排队中」，且不按入队时间累计耗时', async () => {
+    const renderAt = (transfers, now) => renderToString(createSSRApp({ render: () => h(TransferQueue, { transfers, now }) }))
+    // now=1_000_000、startedAt=1：若按入队时间计会渲染成 16m 39s；排队项必须冻结为占位
+    const html = await renderAt([row({ pending: true, status: '处理中', startedAt: 1 })], 1000000)
+    expect(html).toContain('排队中')
+    expect(html).not.toMatch(/16m|999s/)
+    expect(html).toContain('—')
+    // 真正派发后（pending=false，startedAt 被 dispatchTransfer 重置）正常计时
+    const html2 = await renderAt([row({ pending: false, status: '处理中', startedAt: 1 })], 1000000)
+    expect(html2).not.toContain('排队中')
+    expect(html2).toContain('16m 39s')
+  })
 })

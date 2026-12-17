@@ -21,6 +21,14 @@ describe('dnd', () => {
     expect(isSubPath('/a', '/a')).toBe(true)
     expect(isSubPath('/a', '/ab')).toBe(false)
   })
+  it('isSubPath / canDropInto 识别 Windows 反斜杠路径（不能因分隔符不同放过自嵌套）', () => {
+    expect(isSubPath('C:\\x\\a', 'C:\\x\\a\\sub')).toBe(true)
+    expect(isSubPath('C:\\x\\a', 'C:\\x\\ab')).toBe(false)
+    const nested = canDropInto({ sourcePane: 'local', targetPane: 'local', item: { name: 'a', isDir: true }, sourceDir: 'C:\\x', targetDir: 'C:\\x\\a\\sub', connected: false })
+    expect(nested.ok).toBe(false)
+    const self = canDropInto({ sourcePane: 'local', targetPane: 'local', item: { name: 'a', isDir: true }, sourceDir: 'C:\\x', targetDir: 'C:\\x\\a', connected: false })
+    expect(self.ok).toBe(false)
+  })
   it('面板内移动：仅目录可作落点', () => {
     const item = { name: 'x.txt', isDir: false }
     expect(canDropInto({ sourcePane: 'local', targetPane: 'local', item, targetDir: '/a/b', connected: true }).ok).toBe(false)

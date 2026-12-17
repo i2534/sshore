@@ -34,9 +34,11 @@ describe('SearchOverlay：打开时不得自动全量搜索', () => {
     expect(watchBlock).toContain('EMPTY_PATTERN_HINT')
   })
 
-  it('run() 用 shouldSearch 守卫空模式', () => {
-    const body = src.slice(src.indexOf('async function run()'), src.indexOf('function cancel()'))
+  it('run() 用 shouldSearch 守卫空模式，并带 IME 守卫（@keydown.enter）', () => {
+    const body = src.slice(src.indexOf('async function run('), src.indexOf('function cancel()'))
     expect(body).toContain('shouldSearch(')
+    expect(body).toContain('isImeCommit(')
+    expect(src).toContain('@keydown.enter.stop="run"')
   })
 
   it('结果区限高，浮层不再吃掉整屏', () => {

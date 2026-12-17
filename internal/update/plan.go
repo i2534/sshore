@@ -84,7 +84,10 @@ func IsPendingName(name, current string) bool {
 }
 
 // ResumePending 在启动自检时找出上次未完成的待安装文件（Size 置 0，由磁盘决定）。
-func ResumePending(exeDir, current string) (Plan, bool) {
+// exePath 是实际可执行文件路径：恢复出的 Target 必须是它（不再固定拼 sshore 名），
+// 否则自定义可执行文件名下自检进入 ready 后，安装脚本会替换错目标或找不到目标。
+func ResumePending(exePath, current string) (Plan, bool) {
+	exeDir := filepath.Dir(exePath)
 	entries, err := os.ReadDir(exeDir)
 	if err != nil {
 		return Plan{}, false
@@ -107,14 +110,10 @@ func ResumePending(exeDir, current string) (Plan, bool) {
 	if best == "" {
 		return Plan{}, false
 	}
-	ext := ""
-	if strings.HasSuffix(best, ".exe") {
-		ext = ".exe"
-	}
 	toVer, _ := ParsePendingName(best)
 	goos := "linux"
-	if ext == ".exe" {
+	if strings.HasSuffix(best, ".exe") {
 		goos = "windows"
 	}
-	return PlanFor(goos, filepath.Join(exeDir, "sshore"+ext), current, toVer, 0, 0), true
+	return PlanFor(goos, exePath, current, toVer, 0, 0), true
 }

@@ -36,8 +36,11 @@ describe('模态框只能通过显式按钮关闭', () => {
     expect(tplOf(read('SyncConflictsDialog.vue'))).toContain("emit('close'")
   })
 
-  it('AppDialog 仍保留 Enter 提交（只去 Esc，不动键盘提交）', () => {
-    expect(tplOf(read('AppDialog.vue'))).toContain('@keyup.enter="confirm"')
+  it('AppDialog 仍保留 Enter 提交：改挂 keydown（IME 守卫需要）+ stop 隔离', () => {
+    const app = tplOf(read('AppDialog.vue'))
+    expect(app).toContain('@keydown.enter.stop="confirm"')
+    expect(app).toContain('@keydown="onOverlayKeydown"')
+    expect(app).not.toContain('@keyup.enter')
   })
 
   it('不误伤 FilePane：路径栏 Esc 与列表空白点击不在本轮范围', () => {

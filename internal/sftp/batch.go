@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"sshore/internal/forward"
+	"sshore/internal/localfs"
 	"sshore/internal/osutil"
 	"sshore/internal/sshconn"
 )
@@ -58,6 +59,9 @@ func (c *BatchBackend) userFor(host string) string {
 }
 
 func (c *BatchBackend) run(host, user string, batch []byte) (osutil.Outcome, error) {
+	if err := validateHostAlias(host); err != nil {
+		return osutil.Outcome{}, err
+	}
 	c.rememberUser(host, user)
 	dir, err := os.MkdirTemp("", "sshore-sftp")
 	if err != nil {
@@ -121,6 +125,9 @@ func (c *BatchBackend) logEvent(host, level, msg string) {
 // On Windows (no ControlMaster/-f) it instead verifies connectivity by
 // running a throwaway sftp command, and marks the host as connected.
 func (c *BatchBackend) Connect(host, user string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	c.logEvent(host, "info", "sftp connect "+host)
 	if isWindows {
 		// Per-command mode: prove connectivity with a quick `sftp ls .`.
@@ -167,6 +174,9 @@ func (c *BatchBackend) Connect(host, user string) error {
 // Disconnect closes the ControlMaster connection for host.
 // On Windows it just clears the connected mark (per-command mode).
 func (c *BatchBackend) Disconnect(host string) error {
+	if err := validateHostAlias(host); err != nil {
+		return err
+	}
 	c.logEvent(host, "info", "sftp disconnect "+host)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -192,6 +202,9 @@ func (c *BatchBackend) disconnectLocked(host, user string) error {
 // Connected reports whether a ControlMaster connection exists for host.
 // On Windows it reports the in-memory connected mark instead.
 func (c *BatchBackend) Connected(host string) bool {
+	if validateHostAlias(host) != nil {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if isWindows {
@@ -217,17 +230,32 @@ func quoteArg(p string) (string, error) {
 	return "\"" + p + "\"", nil
 }
 
+// quoteRemoteArg 校验**远端**路径并转义。OpenSSH sftp 即使在双引号参数里仍会做远端
+// glob 展开（* ? [），所以单文件操作（rm/get/put/ls/mkdir/rename 等）与 RemoveRecursive
+// 一样统一拒绝通配符元字符，避免一次操作命中一批用户没选中的远端文件（M4）。
+// 本地路径继续用 quoteArg：本地文件名里的 [ ] * 是合法字符，且 sftp 不对本地参数做 glob。
+func quoteRemoteArg(p string) (string, error) {
+	q, err := quoteArg(p)
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(p, "*?[") {
+		return "", fmt.Errorf("路径含通配符 %s，暂不支持（避免远端 glob 展开）", p)
+	}
+	return q, nil
+}
+
 func (c *BatchBackend) buildBatch(op, remote, local string) ([]byte, error) {
 	switch op {
 	case "ls":
-		r, err := quoteArg(remote)
+		r, err := quoteRemoteArg(remote)
 		if err != nil {
 			return nil, err
 		}
 		// -a includes hidden entries (dotfiles); ParseLsLf filters out "."/"..".
 		return []byte(fmt.Sprintf("ls -la %s\n", r)), nil
 	case "get":
-		r, err := quoteArg(remote)
+		r, err := quoteRemoteArg(remote)
 		if err != nil {
 			return nil, err
 		}
@@ -238,7 +266,7 @@ func (c *BatchBackend) buildBatch(op, remote, local string) ([]byte, error) {
 		return []byte(fmt.Sprintf("get %s %s\n", r, l)), nil
 	case "getr":
 		// Recursive directory download; sftp creates the local target dir.
-		r, err := quoteArg(remote)
+		r, err := quoteRemoteArg(remote)
 		if err != nil {
 			return nil, err
 		}
@@ -248,7 +276,7 @@ func (c *BatchBackend) buildBatch(op, remote, local string) ([]byte, error) {
 		}
 		return []byte(fmt.Sprintf("get -r %s %s\n", r, l)), nil
 	case "put":
-		r, err := quoteArg(remote)
+		r, err := quoteRemoteArg(remote)
 		if err != nil {
 			return nil, err
 		}
@@ -263,23 +291,24 @@ func (c *BatchBackend) buildBatch(op, remote, local string) ([]byte, error) {
 		// 约定相反）。改为本地遍历源树、逐文件 put 到最终路径，见 buildPutTreeBatch。
 		return c.buildPutTreeBatch(remote, local)
 	case "rm":
-		r, err := quoteArg(remote)
+		r, err := quoteRemoteArg(remote)
 		if err != nil {
 			return nil, err
 		}
 		return []byte(fmt.Sprintf("rm %s\n", r)), nil
 	case "mkdir":
-		r, err := quoteArg(remote)
+		r, err := quoteRemoteArg(remote)
 		if err != nil {
 			return nil, err
 		}
 		return []byte(fmt.Sprintf("mkdir %s\n", r)), nil
 	case "rename":
-		o, err := quoteArg(remote)
+		// rename 的两个参数都在远端：两端都要过 glob 拒绝。
+		o, err := quoteRemoteArg(remote)
 		if err != nil {
 			return nil, err
 		}
-		n, err := quoteArg(local)
+		n, err := quoteRemoteArg(local)
 		if err != nil {
 			return nil, err
 		}
@@ -306,11 +335,18 @@ func (c *BatchBackend) buildBatch(op, remote, local string) ([]byte, error) {
 // 本地路径用 filepath 家族（本机语义），远端路径一律用 path 家族（POSIX）——Windows
 // 客户端的反斜杠绝不能进远端路径。
 func (c *BatchBackend) buildPutTreeBatch(remoteDir, local string) ([]byte, error) {
-	lines, err := putTreeBatchLines(remoteDir, local)
+	batch, _, err := c.buildPutTreePlan(remoteDir, local)
+	return batch, err
+}
+
+// buildPutTreePlan 同时返回批处理脚本与本次需要建出的远端目录清单（供上传后校验，
+// 防止只有 `-mkdir` 的空目录树因前缀抑制失败而假成功）。
+func (c *BatchBackend) buildPutTreePlan(remoteDir, local string) ([]byte, []string, error) {
+	lines, dirs, err := putTreeBatchLines(remoteDir, local)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return []byte(strings.Join(lines, "\n") + "\n"), nil
+	return []byte(strings.Join(lines, "\n") + "\n"), dirs, nil
 }
 
 // mkdirAncestors 返回远端目录 p **自上而下**的全部层级（含 p 自身），用于逐级幂等 `-mkdir`。
@@ -344,26 +380,35 @@ func mkdirAncestors(p string) []string {
 	return out
 }
 
-// putTreeBatchLines 遍历本地源树，产出批处理行（目录行在前、文件行在后）。
+// putTreeBatchLines 遍历本地源树，产出批处理行（目录行在前、文件行在后）与远端目录清单。
 //
 // 不套用 GoBackend 的 D16 枚举阈值（scanLocalTree）：batch 后端没有进度通道，静默截断
-// 一次上传是数据丢失而调用方无从察觉 —— 宁可慢，不可少传。内部临时文件（本地 .part）
-// 照旧不进清单（D18），源根软链照旧先解析成真实目录（否则 WalkDir 一件都枚举不到）。
-func putTreeBatchLines(remoteDir, local string) ([]string, error) {
+// 一次上传是数据丢失而调用方无从察觉 —— 宁可慢，不可少传。内部临时文件/目录（本地 .part）
+// 照旧不进清单（D18；命中内部临时目录时 return fs.SkipDir 整棵跳过），源根软链/junction 先
+// 解析成真实目录；目录软链/junction 不递归（PutTree 不跟随）。远端路径统一过 quoteRemoteArg
+// 拒绝 glob 元字符。
+func putTreeBatchLines(remoteDir, local string) (lines []string, dirs []string, err error) {
 	root := local
+	// 常规路径沿用 filepath.EvalSymlinks（与既有行为/测试一致）；Windows junction 不是
+	// ModeSymlink、EvalSymlinks 不解析，因此根是链接类（或 Eval 失败）时改用 ResolveRealPath。
 	if resolved, rerr := filepath.EvalSymlinks(root); rerr == nil {
 		root = resolved
 	}
+	if link, lerr := localfs.IsLinkLike(local); lerr == nil && link {
+		if resolved, rerr := localfs.ResolveRealPath(root); rerr == nil {
+			root = resolved
+		}
+	}
 	st, err := os.Stat(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !st.IsDir() {
-		return nil, errors.New("递归上传的本地源必须是目录: " + local)
+		return nil, nil, errors.New("递归上传的本地源必须是目录: " + local)
 	}
 	remoteRoot := path.Clean(remoteDir)
 	mkdirLine := func(remote string) (string, error) {
-		r, qerr := quoteArg(remote)
+		r, qerr := quoteRemoteArg(remote)
 		if qerr != nil {
 			return "", qerr
 		}
@@ -375,9 +420,10 @@ func putTreeBatchLines(remoteDir, local string) ([]string, error) {
 	for _, ancestor := range mkdirAncestors(remoteRoot) {
 		line, aerr := mkdirLine(ancestor)
 		if aerr != nil {
-			return nil, aerr
+			return nil, nil, aerr
 		}
 		dirLines = append(dirLines, line)
+		dirs = append(dirs, ancestor)
 	}
 	// 注：remoteRoot 为 "." 时 mkdirAncestors 返回 nil（当前目录一定存在），下面的
 	// 子目录行与文件行照旧 —— 不需要任何特殊分支。
@@ -386,51 +432,59 @@ func putTreeBatchLines(remoteDir, local string) ([]string, error) {
 		if werr != nil {
 			return werr
 		}
-		if d.IsDir() {
-			if p == root {
-				return nil
-			}
-			rel, rerr := filepath.Rel(root, p)
-			if rerr != nil {
-				return rerr
-			}
-			if IsInternalTemp(filepath.Base(rel)) {
-				return nil
-			}
-			line, lerr := mkdirLine(path.Join(remoteRoot, filepath.ToSlash(rel)))
-			if lerr != nil {
-				return lerr
-			}
-			dirLines = append(dirLines, line)
+		if p == root {
 			return nil
 		}
 		info, ierr := d.Info()
 		if ierr != nil {
 			return ierr
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			// 软链：跟随（与 scanLocalTree 一致）；解析成目录 ⇒ 不递归。
-			sst, serr := os.Stat(p)
-			if serr != nil {
-				return serr
-			}
-			info = sst
-		}
-		if info.IsDir() || !info.Mode().IsRegular() {
-			return nil
-		}
 		rel, rerr := filepath.Rel(root, p)
 		if rerr != nil {
 			return rerr
 		}
-		if IsInternalTemp(filepath.Base(rel)) {
+		base := filepath.Base(rel)
+		if localfs.IsLinkLikeMode(info.Mode()) {
+			// 目录链接（软链 / Windows junction）：不递归，也不作为远端目录创建。
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			if IsInternalTemp(base) {
+				return nil
+			}
+			sst, serr := os.Stat(p)
+			if serr != nil {
+				return serr
+			}
+			if sst.IsDir() || !sst.Mode().IsRegular() {
+				return nil
+			}
+			info = sst
+		} else if d.IsDir() {
+			if IsInternalTemp(base) {
+				// M4：内部临时目录必须整棵跳过，绝不递归进入。
+				return fs.SkipDir
+			}
+			remote := path.Join(remoteRoot, filepath.ToSlash(rel))
+			line, lerr := mkdirLine(remote)
+			if lerr != nil {
+				return lerr
+			}
+			dirLines = append(dirLines, line)
+			dirs = append(dirs, remote)
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if IsInternalTemp(base) {
 			return nil
 		}
 		lq, lerr := quoteArg(p)
 		if lerr != nil {
 			return lerr
 		}
-		rq, rerr := quoteArg(path.Join(remoteRoot, filepath.ToSlash(rel)))
+		rq, rerr := quoteRemoteArg(path.Join(remoteRoot, filepath.ToSlash(rel)))
 		if rerr != nil {
 			return rerr
 		}
@@ -438,11 +492,11 @@ func putTreeBatchLines(remoteDir, local string) ([]string, error) {
 		return nil
 	})
 	if werr != nil {
-		return nil, werr
+		return nil, nil, werr
 	}
 	// 目录行必须在文件行之前：sftp 的 put **不建父目录**，父目录不存在则整批在第一个
 	// 文件上失败。空目录因此也能被建出（与 GoBackend.PutTree / sftp get -r 一致）。
-	return append(dirLines, fileLines...), nil
+	return append(dirLines, fileLines...), dirs, nil
 }
 
 func (c *BatchBackend) writeBatch(dir string, content []byte) (string, error) {
@@ -495,7 +549,7 @@ func (c *BatchBackend) ListMany(host, user string, paths []string) (map[string][
 	c.logEvent(host, "info", fmt.Sprintf("sftp ls many (%d dirs)", len(paths)))
 	var sb strings.Builder
 	for _, p := range paths {
-		q, err := quoteArg(p)
+		q, err := quoteRemoteArg(p)
 		if err != nil {
 			c.logEvent(host, "error", "sftp ls many failed: "+err.Error())
 			return nil, fmt.Errorf("ListMany: %w", err)
@@ -704,7 +758,7 @@ func (c *BatchBackend) Put(host, user, local, remote string) error {
 // 命令失败如实透出（`-mkdir` 容忍「已存在」，`put` 失败仍中止整批）。
 func (c *BatchBackend) PutRecursive(host, user, local, remoteDir string) error {
 	c.logEvent(host, "info", "sftp put -r "+local+" → "+remoteDir)
-	batch, err := c.buildBatch("putr", remoteDir, local)
+	batch, dirs, err := c.buildPutTreePlan(remoteDir, local)
 	if err != nil {
 		c.logEvent(host, "error", "sftp put -r failed: "+err.Error())
 		return err
@@ -718,7 +772,37 @@ func (c *BatchBackend) PutRecursive(host, user, local, remoteDir string) error {
 		c.logEvent(host, "error", "sftp put -r failed: "+commandErr(out))
 		return fmt.Errorf("sftp put -r failed: %s", commandErr(out))
 	}
+	// M4：`-mkdir` 失败被前缀抑制（EXIT 仍为 0）。空目录树（没有任何 put 文件）会因此
+	// 整批假成功；上传后必须逐个校验本次应建目录确实存在（缺失/为文件都算失败）。
+	if verr := c.verifyRemoteDirs(host, user, dirs); verr != nil {
+		c.logEvent(host, "error", "sftp put -r verify failed: "+verr.Error())
+		return fmt.Errorf("sftp put -r 目录校验失败: %w", verr)
+	}
 	c.logEvent(host, "info", "sftp put -r done")
+	return nil
+}
+
+// verifyRemoteDirs 在一次上传批处理后校验本次声称建出的远端目录是否真实存在。
+// 使用一次 ListMany 批量列出所有目录：缺失（尤其 `-mkdir` 被抑制的失败）会缺席于返回 map，
+// 因此能被识别；若某路径被一个同名文件占据，`ls -l <file>` 返回单条且 Name == 请求路径，
+// 同样判为失败。空目录在 parseListMany 里是「存在的空块」，不会被误判为缺失。
+func (c *BatchBackend) verifyRemoteDirs(host, user string, dirs []string) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	res, err := c.ListMany(host, user, dirs)
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		items, ok := res[d]
+		if !ok {
+			return fmt.Errorf("远端目录未创建或不可读: %s", d)
+		}
+		if len(items) == 1 && !items[0].IsDir && items[0].Name == d {
+			return fmt.Errorf("远端目标不是目录: %s", d)
+		}
+	}
 	return nil
 }
 
@@ -749,18 +833,30 @@ func (c *BatchBackend) Remove(host, user, path string) error {
 //  3. 路径含 glob 元字符（* ? [）→ 直接拒绝：sftp 会对参数做远端 glob 展开，可能删错文件。
 //
 // 失败语义：部分删除不回滚，错误里带上远端原文。
-func (c *BatchBackend) RemoveRecursive(host, user, path string) error {
-	if path == "" || path == "/" {
-		return fmt.Errorf("拒绝递归删除根路径: %q", path)
+func (c *BatchBackend) RemoveRecursive(host, user, remotePath string) error {
+	// M4：先 path.Clean 再判定根/相对根，堵住 "//"、"/."、"/tmp/.." 等规范化后为根的绕过；
+	// 拒绝空、.、..、根以及 "../..." 逃逸路径。后续一切操作只用 clean 后的路径。
+	// 任何原始路径分量里出现 ".." 都直接拒绝（即使 path.Clean 后落在根内，如 "/../x"），
+	// 避免调用方靠 .. 绕过规范化直觉做范围外动作。
+	for _, comp := range strings.Split(remotePath, "/") {
+		if comp == ".." {
+			return fmt.Errorf("拒绝递归删除含 .. 的路径: %q", remotePath)
+		}
 	}
-	if strings.ContainsAny(path, "*?[") {
-		return fmt.Errorf("路径含通配符 %s，暂不支持递归删除（避免远端 glob 误删）", path)
+	clean := path.Clean(remotePath)
+	if remotePath == "" || clean == "" || clean == "." || clean == ".." || clean == "/" ||
+		strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/../") {
+		return fmt.Errorf("拒绝递归删除根路径: %q", remotePath)
 	}
-	c.logEvent(host, "info", "sftp rm -r "+path)
+	if strings.ContainsAny(clean, "*?[") {
+		return fmt.Errorf("路径含通配符 %s，暂不支持递归删除（避免远端 glob 误删）", remotePath)
+	}
+	remotePath = clean
+	c.logEvent(host, "info", "sftp rm -r "+remotePath)
 
 	var files []string
-	var dirsByDepth []string // 自底向上
-	queue := []string{path}
+	var dirs []string // BFS 收集（父先于子）；删除前整体反转成自底向上
+	queue := []string{remotePath}
 	for len(queue) > 0 {
 		batch := queue
 		if len(batch) > 64 {
@@ -769,20 +865,20 @@ func (c *BatchBackend) RemoveRecursive(host, user, path string) error {
 		queue = queue[len(batch):]
 		res, err := c.ListMany(host, user, batch)
 		if err != nil {
-			return fmt.Errorf("sftp rm -r %s: 列举失败: %w", path, err)
+			return fmt.Errorf("sftp rm -r %s: 列举失败: %w", remotePath, err)
 		}
 		for _, dir := range batch {
 			items, ok := res[dir]
 			if !ok {
-				return fmt.Errorf("sftp rm -r %s: 目录不可读 %s", path, dir)
+				return fmt.Errorf("sftp rm -r %s: 目录不可读 %s", remotePath, dir)
 			}
 			// 单文件目标：sftp ls -l <file> 只返回它自己，且实测 Item.Name 就是**完整远端路径**
 			// （见 watch/scan.go:121-127 的同类处理）。判别必须用 Name == path 逐字比较：
 			// 目录参数的列表返回的是子项 basename，因此"目录 /root/foo 里恰有一个同名文件 foo"
 			// 不会被误判成单文件（否则只发 -rm、漏删整棵子树）。
-			if dir == path && len(items) == 1 && !items[0].IsDir &&
-				items[0].Name == path {
-				return c.removeBatch(host, user, []string{path}, nil)
+			if dir == remotePath && len(items) == 1 && !items[0].IsDir &&
+				items[0].Name == remotePath {
+				return c.removeBatch(host, user, []string{remotePath}, nil)
 			}
 			for _, it := range items {
 				full := dir + "/" + it.Name
@@ -793,7 +889,7 @@ func (c *BatchBackend) RemoveRecursive(host, user, path string) error {
 				}
 				if it.IsDir {
 					queue = append(queue, full)
-					dirsByDepth = append([]string{full}, dirsByDepth...) // 深度越深越靠前
+					dirs = append(dirs, full)
 				} else {
 					files = append(files, full)
 				}
@@ -801,7 +897,11 @@ func (c *BatchBackend) RemoveRecursive(host, user, path string) error {
 		}
 	}
 
-	return c.removeBatch(host, user, files, append(dirsByDepth, path))
+	// BFS 收集顺序保证父先于子；整体反转即子→父（O(n) 替代原先前插的 O(n²)）。
+	for i, j := 0, len(dirs)-1; i < j; i, j = i+1, j-1 {
+		dirs[i], dirs[j] = dirs[j], dirs[i]
+	}
+	return c.removeBatch(host, user, files, append(dirs, remotePath))
 }
 
 // removeBatch 把删除命令压成一个批处理：每条加 '-' 前缀（一项失败不中止整批），
@@ -809,7 +909,7 @@ func (c *BatchBackend) RemoveRecursive(host, user, path string) error {
 func (c *BatchBackend) removeBatch(host, user string, files, dirsBottomUp []string) error {
 	var sb strings.Builder
 	write := func(cmd, p string) error {
-		q, err := quoteArg(p)
+		q, err := quoteRemoteArg(p)
 		if err != nil {
 			return err
 		}
@@ -916,6 +1016,12 @@ func (c *BatchBackend) Mkdir(host, user, path string) error {
 }
 
 // Rename renames/moves a remote file or directory.
+//
+// 注意（新 #9）：batch 后端直接发 OpenSSH `rename` 批处理命令，**不做** GoBackend.Rename
+// 的 Lstat 目录预检；目标已存在时的覆盖行为由远端 sftp 服务端决定（OpenSSH sftp-server
+// 的普通 rename 在目标存在/为目录时会失败，不会删除目标），错误原文随 stderr 透出。
+// 需要「目标存在且任一方为目录 → 明确中文拒绝覆盖；文件→文件原子替换」语义时请使用 gosftp 后端。
+// 两端的远端路径同样过 quoteRemoteArg 拒绝 glob 元字符。
 func (c *BatchBackend) Rename(host, user, oldPath, newPath string) error {
 	c.logEvent(host, "info", "sftp rename "+oldPath+" → "+newPath)
 	batch, err := c.buildBatch("rename", oldPath, newPath)

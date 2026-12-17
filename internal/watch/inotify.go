@@ -29,6 +29,11 @@ type InotifySource struct {
 	proc *osutil.Process
 	ch   chan Event
 	done chan struct{}
+	// ready 在 "Watches established." 被看到、启动期致命错误出现、或探测进程
+	// 退出时关闭。引擎借此在启动/重连时先等 watch 真正建立，再触发全量对账，
+	// 消除"对账扫描完成 → watch 建立"之间的事件空窗。
+	ready     chan struct{}
+	readyOnce sync.Once
 
 	// quit 是"停"信号：Close 与 ctx 取消都通过 quitOnce 先关闭它，再杀进程。
 	// 它给被背压顶住的 emit 发送方一条退路——否则阻塞的发送方会一直占着
@@ -56,10 +61,46 @@ func NewInotifySource(sp osutil.Streamer, o DetectOpts, log func(level, msg stri
 	if log == nil {
 		log = func(string, string) {}
 	}
-	return &InotifySource{sp: sp, opts: o, log: log, quit: make(chan struct{})}
+	return &InotifySource{sp: sp, opts: o, log: log, quit: make(chan struct{}), ready: make(chan struct{})}
 }
 
 func (s *InotifySource) Info() Info { return Info{Mode: "inotify"} }
+
+// WaitReady 等待 watch 集合建立完成（或启动失败/进程退出）。
+// 返回 nil 表示已收到 "Watches established."；返回错误表示启动期致命错误、
+// 进程在建立 watch 前退出，或 ctx 超时/取消。
+func (s *InotifySource) WaitReady(ctx context.Context) error {
+	s.mu.Lock()
+	ready := s.ready
+	s.mu.Unlock()
+	if ready == nil {
+		return nil // 零值构造的兜底：没有 ready 信号可等
+	}
+	select {
+	case <-ready:
+		if err := s.Err(); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		established := s.sawEstablished
+		s.mu.Unlock()
+		if !established {
+			return fmt.Errorf("inotifywait 在 watches established 之前退出")
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// signalReady 幂等地关闭 ready（可在持锁或不持锁时调用：关闭操作本身不阻塞）。
+func (s *InotifySource) signalReady() {
+	s.readyOnce.Do(func() {
+		if s.ready != nil {
+			close(s.ready)
+		}
+	})
+}
 
 // RemoteCommand 单独导出便于测试断言参数构造。
 func (s *InotifySource) RemoteCommand() string {
@@ -112,6 +153,7 @@ func (s *InotifySource) Start(ctx context.Context) (<-chan Event, error) {
 		close(ch)
 		s.emitMu.Unlock()
 		close(done)
+		s.signalReady()
 	}()
 
 	// ctx 取消必须真正杀掉探测进程（HARD REQUIREMENT：Start 必须 honour ctx）。
@@ -154,6 +196,8 @@ func (s *InotifySource) Close() error {
 	s.mu.Unlock()
 	// 即使 proc 尚未发布（Start 失败）也释放 quit，保证不会留下阻塞的发送方。
 	s.requestQuit()
+	// 若在 watch 建立前就被关闭，等待 ready 的一方也必须被唤醒。
+	s.signalReady()
 	if proc == nil {
 		return nil
 	}
@@ -219,6 +263,7 @@ func (s *InotifySource) noteWatchProblem(ch chan Event, line string) bool {
 		s.mu.Lock()
 		s.sawEstablished = true
 		s.mu.Unlock()
+		s.signalReady()
 		return true
 	case strings.Contains(l, "setting up watches"):
 		return true
@@ -228,6 +273,7 @@ func (s *InotifySource) noteWatchProblem(ch chan Event, line string) bool {
 		s.startErr = err
 		s.mu.Unlock()
 		s.log("error", err.Error())
+		s.signalReady()
 		s.signalOverflow(ch)
 		return true
 	case strings.Contains(l, "couldn't watch"):
@@ -244,6 +290,7 @@ func (s *InotifySource) noteWatchProblem(ch chan Event, line string) bool {
 			}
 		}
 		s.mu.Unlock()
+		s.signalReady()
 		if fatal {
 			if strings.Contains(l, "no such file") {
 				s.log("error", "远端路径不存在："+line)

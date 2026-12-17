@@ -242,6 +242,27 @@ export namespace main {
 	        this.repo = source["repo"];
 	    }
 	}
+	// 配置只读/备份状态（由后端 App.GetConfigStatus 返回）。
+	export class ConfigStatus {
+	    read_only: boolean;
+	    error: string;
+	    config_path: string;
+	    backup_path: string;
+	    backup_ok: boolean;
+
+	    static createFrom(source: any = {}) {
+	        return new ConfigStatus(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.read_only = source["read_only"];
+	        this.error = source["error"];
+	        this.config_path = source["config_path"];
+	        this.backup_path = source["backup_path"];
+	        this.backup_ok = source["backup_ok"];
+	    }
+	}
 	export class LocalSearchOutcome {
 	    hits: localfs.Hit[];
 	    scanned: number;
@@ -586,4 +607,3 @@ export namespace update {
 	}
 
 }
-

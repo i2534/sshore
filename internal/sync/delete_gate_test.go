@@ -14,7 +14,9 @@ func TestDeleteGateBlocksAllUnsafeCases(t *testing.T) {
 		{"根目录消失", DeleteGateInput{MirrorDelete: true, Complete: true, RootGone: true}, false},
 		{"内核队列溢出", DeleteGateInput{MirrorDelete: true, Complete: true, Overflow: true}, false},
 		{"重连/启动后的第一轮", DeleteGateInput{MirrorDelete: true, Complete: true, FirstRound: true}, false},
-		{"远端看起来空了", DeleteGateInput{MirrorDelete: true, Complete: true, CountKnown: true, PrevCount: 5, CurCount: 0}, false},
+		// 完整扫描后根目录存在但内容为空：属于合法删空，不能硬拒绝，
+		// 由阈值臂挂起等待确认（详见 TestDeleteGateCompleteEmptyDirNeedsConfirm）。
+		{"完整空扫描达到阈值", DeleteGateInput{MirrorDelete: true, Complete: true, CountKnown: true, PrevCount: 5, CurCount: 0, PendingCount: 5}, false},
 		{"正常小批量", base, true},
 	}
 	for _, c := range cases {
@@ -63,14 +65,23 @@ func TestDeleteGateEventPathAbsoluteFallback(t *testing.T) {
 	}
 }
 
-// 空远端硬拒绝（delete_gate.go 的 in.CountKnown && CurCount==0 && PrevCount>0）
-// 必须带 CountKnown 前置条件。原因：事件路径上引擎不掌握 CurCount，会把 CurCount
-// 留在零值，而 PrevCount 来自 state 可能 > 0；若去掉该前置条件，这条硬拒绝会在
-// 每次事件路径判定时触发，从而永久阻断 inotify 路径上的所有删除。此测试固定该
-// 契约，禁止后人"修复"掉这个前置条件。
-func TestDeleteGateEmptyRemoteHardDenyRequiresKnownCounts(t *testing.T) {
+// M6：目录从 N 个文件删到 0 时，完整扫描确认根目录仍存在只是为空 ⇒ 这是合法
+// 删空，不能被“疑似掉线”硬拒绝（否则最后一个文件永远删不掉、也没有确认入口），
+// 而应由阈值臂挂起等待用户确认。疑似掉线由 RootGone / 扫描不完整硬拒绝覆盖。
+func TestDeleteGateCompleteEmptyDirNeedsConfirm(t *testing.T) {
+	got := EvaluateDeleteGate(DeleteGateInput{MirrorDelete: true, Complete: true, CountKnown: true, PrevCount: 5, CurCount: 0, PendingCount: 5})
+	if got.Allowed {
+		t.Fatalf("完整空扫描待删 5 个不能直接放行，得到 %+v", got)
+	}
+	if !got.NeedsConfirm {
+		t.Fatalf("完整空扫描应挂起等待确认而不是硬拒绝，得到 %+v", got)
+	}
+}
+
+// 事件路径 CountKnown=false 时同样不能因 CurCount 零值触发“远端为空”硬拒绝。
+func TestDeleteGateEmptyRemoteDoesNotHardDenyWithoutKnownCounts(t *testing.T) {
 	got := EvaluateDeleteGate(DeleteGateInput{MirrorDelete: true, Complete: true, PrevCount: 5, CurCount: 0, PendingCount: 0})
 	if !got.Allowed {
-		t.Fatalf("调用方未声明计数真实时，空远端硬拒绝不得触发，得到 %+v", got)
+		t.Fatalf("调用方未声明计数真实时不得触发空远端硬拒绝，得到 %+v", got)
 	}
 }

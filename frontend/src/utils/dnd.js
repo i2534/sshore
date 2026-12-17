@@ -26,9 +26,18 @@ export function hitPane({ x, y }, rects) {
 }
 
 export function isSubPath(parent, child) {
-  if (parent === child) return true
-  const p = parent.replace(/\/+$/, '')
-  return child.startsWith(p + '/')
+  const p = String(parent || '').replace(/[\\/]+$/, '')
+  const c = String(child || '').replace(/[\\/]+$/, '')
+  if (p === c) return true
+  return c.startsWith(p + '/') || c.startsWith(p + '\\')
+}
+
+// 按 parent 自身的分隔符风格拼一段（Windows \ 与 POSIX / 都支持）。
+function joinOne(parent, name) {
+  const s = String(parent || '')
+  const sep = s.includes('\\') && !s.includes('/') ? '\\' : '/'
+  const body = s.replace(/[\\/]+$/, '')
+  return body === '' ? sep + name : body + sep + name
 }
 
 // item 缺省用 { name, isDir }；跨面板投递在源面板侧调用时 target 为对侧。
@@ -38,8 +47,9 @@ export function canDropInto({ sourcePane, targetPane, item, sourceDir, targetDir
     if (!item || !item.isDir) return { ok: false, reason: '只能放到目录上' }
     if (!targetDir || !sourceDir) return { ok: false, reason: '目标未知' }
     // 拖到目录自己所在的那一行也属于「移动到自身」：item.name === 目标末段即同一路径。
-    const targetInsideItem = isSubPath(sourceDir + '/' + item.name, targetDir)
-    const targetIsTheItem = sourceDir.replace(/\/+$/, '') + '/' + item.name === targetDir.replace(/\/+$/, '')
+    const itemPath = joinOne(sourceDir, item.name)
+    const targetInsideItem = isSubPath(itemPath, targetDir)
+    const targetIsTheItem = itemPath.replace(/[\\/]+$/, '') === String(targetDir || '').replace(/[\\/]+$/, '')
     if (targetInsideItem || targetIsTheItem) {
       return { ok: false, reason: '不能移动到自身或其子目录' }
     }

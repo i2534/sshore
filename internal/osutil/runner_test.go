@@ -157,6 +157,63 @@ func TestStartFailureReturnsNilProcess(t *testing.T) {
 	}
 }
 
+// M7 回归：直接子进程退出，但后代进程（模拟 ProxyCommand）仍持有 stderr 写端。
+// 旧实现 streams.Wait() 在 cmd.Wait() 之前，且不关父端读端，Wait 会被后代拖到
+// 永久阻塞；新实现用 WaitDelay 在有界时间内关闭父端读端并返回。
+func TestStartStreamUnblocksWhenDescendantHoldsStderr(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("缺少 sh")
+	}
+	sp := NewStreamer()
+	lines := make(chan string, 4)
+	p, err := sp.StartStream("sh", []string{"-c", "sleep 10 & echo hi >&2"}, StreamHandlers{
+		OnStderr: func(l string) { lines <- l },
+	})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	// 先确认 shell 已执行到 echo（后台 sleep 已 fork 并继承 stderr 写端）。
+	select {
+	case got := <-lines:
+		if got != "hi" {
+			t.Fatalf("want line hi, got %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("未收到 stderr 行（后台后代可能未继承管道）")
+	}
+	done := make(chan Outcome, 1)
+	go func() { done <- p.Wait() }()
+	select {
+	case out := <-done:
+		if out.ExitCode != 0 {
+			t.Fatalf("shell 正常退出，ExitCode 应保留为 0，got %d", out.ExitCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait 被后代持有的 stderr 阻塞（WaitDelay/父端管道关闭未生效）")
+	}
+}
+
+// 行回调语义与旧 scanLines/bufio.Scanner 对齐：无换行结尾的尾行在进程结束时也要回放。
+func TestStartStreamFlushesTrailingLineWithoutNewline(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("缺少 sh")
+	}
+	sp := NewStreamer()
+	var out []string
+	p, err := sp.StartStream("sh", []string{"-c", "printf 'tail-without-newline'"}, StreamHandlers{
+		OnStdout: func(l string) { out = append(out, l) },
+	})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+	if got := p.Wait(); got.ExitCode != 0 {
+		t.Fatalf("exit=%d", got.ExitCode)
+	}
+	if len(out) != 1 || out[0] != "tail-without-newline" {
+		t.Fatalf("尾行应在 Wait 前回放，got %#v", out)
+	}
+}
+
 // CtxRunner 必须真正取消子进程（对齐 config/parser.go:84 的既有做法）。
 func TestCtxRunnerCancelsProcess(t *testing.T) {
 	r := NewCtxRunner()

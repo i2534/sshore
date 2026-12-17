@@ -5,7 +5,10 @@ rem log protocol: each failure writes STEP=<n> ERR=<reason>; last line RESULT=ok
 rem ASCII ONLY. cmd.exe decodes this file with the console code page; non-ASCII bytes (e.g. a
 rem Chinese comment) can swallow the line terminator and shift every following line, making the
 rem script abort within milliseconds with EXIT=255 and an empty log (measured on real Windows).
-setlocal enabledelayedexpansion
+rem Delayed expansion stays DISABLED: SSHORE_TARGET/PENDING/BACKUP/LOG are user paths and may
+rem contain an exclamation mark, which cmd would otherwise expand or swallow. No exclamation
+rem variable references are used anywhere below.
+setlocal disabledelayedexpansion
 set "PID=%SSHORE_PID%"
 set "TARGET=%SSHORE_TARGET%"
 set "PENDING=%SSHORE_PENDING%"
@@ -15,6 +18,7 @@ set "LOG=%SSHORE_LOG%"
 set "WAIT=%SSHORE_WAIT%"
 if "%WAIT%"=="" set "WAIT=60"
 if "%LOG%"=="" set "LOG=%TEMP%\sshore-update.log"
+set "ARGSERR="
 type nul > "%LOG%" 2>nul
 if not exist "%LOG%" (set "ARGSERR=cannot create log file" & goto :args)
 
@@ -37,6 +41,7 @@ if exist "%BACKUP%\" (set "ARGSERR=BACKUP points to an existing directory" & got
 cd /d "%~dp0" || goto :step0
 for %%A in ("%PENDING%") do set "PB=%%~nxA"
 for %%A in ("%BACKUP%") do set "BB=%%~nxA"
+for %%A in ("%TARGET%") do set "TARGETNAME=%%~nxA"
 
 rem 2) wait for the old process to exit
 set /a WAITED=0
@@ -49,13 +54,14 @@ set /a WAITED+=1
 goto :wait
 :waited
 
-rem 3) verify size (delayed expansion: PEND_SIZE is set in the line right above)
+rem 3) verify size (delayed expansion disabled: PEND_SIZE is set on the previous line)
 for %%A in ("%PENDING%") do set "PEND_SIZE=%%~zA"
-if not "!PEND_SIZE!"=="%SIZE%" goto :step3
+if not "%PEND_SIZE%"=="%SIZE%" goto :step3
 
 rem 4) drop older backups (keep this pending and this backup; skip sidecar/script/log)
-for %%f in ("%CD%\sshore.v*") do call :maybe_del "%%~nxf"
-for %%f in ("%CD%\sshore.dev-*") do call :maybe_del "%%~nxf"
+rem Glob matches sshore.* so no-v backups (sshore.0.6.0) are cleaned too; :maybe_del only
+rem accepts sshore.v*, sshore.dev-*, sshore.<digit>* and never touches TARGET/PB/BB.
+for %%f in ("%CD%\sshore.*") do (set "N=%%~nxf" & call :maybe_del)
 
 rem 5) back up the old binary, then confirm the backup is in place (spec 8.3: never lose the app)
 move /y "%TARGET%" "%BACKUP%" >nul || goto :rollback_step5
@@ -64,13 +70,18 @@ rem 6) install the new version (roll back on failure)
 if not exist "%PENDING%" goto :rollback_step3
 move /y "%PENDING%" "%TARGET%" >nul || goto :rollback_replace
 
-rem 8) start it and probe liveness for 3 seconds
+rem 8) snapshot existing PIDs, start it and probe liveness for 3 seconds
+rem Probing by PID delta avoids treating another same-named instance as the new process.
+set "OLDPIDS="
+for /f "tokens=2 delims=," %%P in ('tasklist /FI "IMAGENAME eq %TARGETNAME%" /FO CSV /NH 2^>nul') do call :add_old "%%~P"
 start "" "%TARGET%"
 ping -n 4 127.0.0.1 >nul
-for %%A in ("%TARGET%") do set "EXENAME=%%~nxA"
-tasklist /FI "IMAGENAME eq !EXENAME!" 2>nul | find /i "!EXENAME!" >nul
-if errorlevel 1 goto :rollback_launch
+set "FOUND="
+for /f "tokens=2 delims=," %%P in ('tasklist /FI "IMAGENAME eq %TARGETNAME%" /FO CSV /NH 2^>nul') do call :check_pid "%%~P"
+if defined FOUND goto :launched_ok
+goto :rollback_launch
 
+:launched_ok
 rem 9) success
 >> "%LOG%" echo RESULT=ok
 del "%LOG%" >nul 2>nul
@@ -79,13 +90,33 @@ rem immediately, so a trailing exit /b 0 would never run (measured: exit 1 witho
 (goto) 2>nul & del "%~f0" >nul 2>nul & exit /b 0
 
 :maybe_del
-set "N=%~1"
+if not defined N exit /b 0
 if /i "%N%"=="%PB%" exit /b 0
 if /i "%N%"=="%BB%" exit /b 0
-if /i "%N:~-7%"==".sha256" exit /b 0
+if /i "%N%"=="%TARGETNAME%" exit /b 0
 if /i "%N%"=="sshore-update.cmd" exit /b 0
 if /i "%N%"=="sshore-update.log" exit /b 0
+if /i "%N:~-7%"==".sha256" exit /b 0
+rem only backup-shaped names: sshore.v*, sshore.dev-*, or sshore.<digit>*
+set "C=%N:~7,1%"
+if /i "%C%"=="v" goto :maybe_del_go
+if /i "%N:~7,4%"=="dev-" goto :maybe_del_go
+if "%C%" GEQ "0" if "%C%" LEQ "9" goto :maybe_del_go
+exit /b 0
+:maybe_del_go
 del "%CD%\%N%" >nul 2>nul
+exit /b 0
+
+:add_old
+if "%~1"=="" exit /b 0
+set "OLDPIDS=%OLDPIDS% %~1 "
+exit /b 0
+
+:check_pid
+if "%~1"=="" exit /b 0
+echo %OLDPIDS%| findstr /c:" %~1 " >nul
+if not errorlevel 1 exit /b 0
+set "FOUND=1"
 exit /b 0
 
 :rollback_replace
@@ -116,7 +147,7 @@ exit /b 3
 
 :args
 if not defined ARGSERR set "ARGSERR=invalid arguments"
->> "%LOG%" echo STEP=args ERR=!ARGSERR!
+>> "%LOG%" echo STEP=args ERR=%ARGSERR%
 >> "%LOG%" echo RESULT=fail:args
 exit /b 2
 :step0

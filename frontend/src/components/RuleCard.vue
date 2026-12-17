@@ -7,6 +7,8 @@ import { modeLabel } from '../utils/forward'
 const props = defineProps({
   tunnel: { type: Object, required: true },
   state: { type: String, default: 'stopped' },
+  // 日志过滤作用域（与 LogPanel 的 scope 对应）；缺省 '' 走 store 的 legacy 字段。
+  logScope: { type: String, default: '' },
 })
 const emit = defineEmits(['edit', 'delete', 'changed'])
 const busy = ref(false)
@@ -18,8 +20,9 @@ const dotCls = computed(() =>
   : props.state === 'error' ? 'err' : 'off')
 
 function toggleLog() {
-  logStore.filterSource = logStore.filterSource === props.tunnel.id ? '' : props.tunnel.id
+  logStore.toggleFilterSource(props.logScope, props.tunnel.id)
 }
+const logOn = computed(() => logStore.sourceFor(props.logScope) === props.tunnel.id)
 
 async function toggle() {
   busy.value = true
@@ -53,7 +56,7 @@ async function toggle() {
     <div class="actions">
       <button class="ghost" @click="emit('edit', tunnel)">编辑</button>
       <button class="ghost danger" @click="emit('delete', tunnel)">删除</button>
-      <button class="ghost" :class="{ on: logStore.filterSource === tunnel.id }" @click="toggleLog">日志</button>
+      <button class="ghost" :class="{ on: logOn }" @click="toggleLog">日志</button>
       <button :disabled="busy" @click="toggle">
         {{ tunnel.enabled ? '停止' : '启动' }}
       </button>

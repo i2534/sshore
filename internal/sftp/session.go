@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -212,6 +213,76 @@ func (p *Pool) AcquireList(ctx context.Context, host, user string) (*Session, er
 	s.setState(sessBusy)
 	p.markSessionConnected(s)
 	return p.track(s), nil
+}
+
+// AcquireRecover 为启动/退出恢复探测建一条会话：优先复用 idle，否则新建（M3）。
+// 与 AcquireList 的关键区别：
+//   - 不调用 markSessionConnected —— 启动恢复探测不能把主机误点亮成粘性 Connected；
+//   - 新建的会话不加入 pool.all —— 探测结束由调用方 pool.Release(s,false) 关闭，
+//     不会在退出/启动路径留下池内死会话（旧实现只 s.close() 导致死会话永久留在 all）。
+//
+// 复用的 idle 会话原本在 all 里，Release(s,false) 会负责从 all 移除并关闭。
+func (p *Pool) AcquireRecover(host, user string) (*Session, error) {
+	key := host + "\x00" + user
+	for {
+		p.mu.Lock()
+		lst := p.idle[key]
+		if len(lst) == 0 {
+			p.mu.Unlock()
+			break
+		}
+		s := lst[len(lst)-1]
+		p.idle[key] = lst[:len(lst)-1]
+		if len(p.idle[key]) == 0 {
+			delete(p.idle, key)
+		}
+		if s.Closed() {
+			delete(p.all, s)
+			p.mu.Unlock()
+			s.close()
+			continue
+		}
+		s.setState(sessBusy)
+		p.mu.Unlock()
+		return s, nil
+	}
+	s, err := p.dial(host, user)
+	if err != nil {
+		return nil, err
+	}
+	if s == nil {
+		return nil, errors.New("会话为空")
+	}
+	s.setState(sessBusy)
+	return s, nil
+}
+
+// TakeIdle 从 idle 取出一个可用会话（不新建、不标记连接）。用于退出清理复用已有会话，
+// 避免对不可达主机重新拨号；已关闭的 idle 顺手剔除并关闭。无可用会话返回 nil。
+func (p *Pool) TakeIdle(host, user string) *Session {
+	key := host + "\x00" + user
+	for {
+		p.mu.Lock()
+		lst := p.idle[key]
+		if len(lst) == 0 {
+			p.mu.Unlock()
+			return nil
+		}
+		s := lst[len(lst)-1]
+		p.idle[key] = lst[:len(lst)-1]
+		if len(p.idle[key]) == 0 {
+			delete(p.idle, key)
+		}
+		if s.Closed() {
+			delete(p.all, s)
+			p.mu.Unlock()
+			s.close()
+			continue
+		}
+		s.setState(sessBusy)
+		p.mu.Unlock()
+		return s
+	}
 }
 
 // RemoveIdle 把 s 从 idle 列表里摘掉（若在）。I3(b)：Cancel 在关闭会话之前调用 ——

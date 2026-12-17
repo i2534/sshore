@@ -109,6 +109,6 @@ describe('SftpView 复制「文件」接线', () => {
     expect(src).toContain('existingNames ?? (targetItems || []).map(')
     expect(src).toContain('if (!keepSelection) sel.remove(sourceSelection, doneNames)')
     expect(src).toContain('return { ...s, results, cancelled: hasCancelled(batch) }')
-    expect(src).toContain("hasCancelled } from '../utils/queue'")
+    expect(src).toMatch(/hasCancelled[\s\S]{0,240}from '\.\.\/utils\/queue'/)
   })
 })

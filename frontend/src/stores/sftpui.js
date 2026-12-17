@@ -21,6 +21,16 @@ function normalizeSort(sort) {
   return { key: normalizeSortKey(s.key), dir: normalizeSortDir(s.dir) }
 }
 
+// 排序写盘串行化：setSort 是「GetSftpUI 读回 → 合并 → SaveSftpUI 写回」的多步流程，
+// 快速连点列头时若两轮交错，后读到的旧快照会覆盖先写的新排序。用 Promise 链保证同一时间
+// 只有一轮读-改-写，失败也继续放行后续请求。
+let saveChain = Promise.resolve()
+function enqueueSave(fn) {
+  const run = saveChain.then(fn, fn)
+  saveChain = run.catch(() => {})
+  return run
+}
+
 export const useSftpUIStore = defineStore('sftpui', {
   state: () => ({
     loaded: false,
@@ -73,23 +83,25 @@ export const useSftpUIStore = defineStore('sftpui', {
     // AddRemoteRecent / SftpHome 等写路径会更新 cur，若整结构回写就会把较新的路径字段
     // 静默回滚（审核 BF2）。
     async saveSnapshot() {
-      const cur = await GetSftpUI()
-      const curRemote = (cur && cur.last_remote_dirs) || {}
-      const local = normalizeSort(this.sort.local)
-      const remote = normalizeSort(this.sort.remote)
-      const payload = {
-        // 六个键逐字 snake_case（禁止 {...this.$state} 展开）：Go 侧按 json tag 精确解码，
-        // camelCase 会被静默忽略 ⇒ 整段清零。
-        last_local_dir: (cur && cur.last_local_dir) || '',
-        // 路径 map 以读回为基底、本 store 知道的 host 胜出：整体覆盖会抹掉后端其它写路径
-        // 加进来的 host，只取本 store 又会回滚它们。
-        last_remote_dirs: { ...curRemote, ...this.lastRemoteDirs },
-        sort_local_key: local.key,
-        sort_local_dir: local.dir,
-        sort_remote_key: remote.key,
-        sort_remote_dir: remote.dir,
-      }
-      await SaveSftpUI(payload)
+      return enqueueSave(async () => {
+        const cur = await GetSftpUI()
+        const curRemote = (cur && cur.last_remote_dirs) || {}
+        const local = normalizeSort(this.sort.local)
+        const remote = normalizeSort(this.sort.remote)
+        const payload = {
+          // 六个键逐字 snake_case（禁止 {...this.$state} 展开）：Go 侧按 json tag 精确解码，
+          // camelCase 会被静默忽略 ⇒ 整段清零。
+          last_local_dir: (cur && cur.last_local_dir) || '',
+          // 路径 map 以读回为基底、本 store 知道的 host 胜出：整体覆盖会抹掉后端其它写路径
+          // 加进来的 host，只取本 store 又会回滚它们。
+          last_remote_dirs: { ...curRemote, ...this.lastRemoteDirs },
+          sort_local_key: local.key,
+          sort_local_dir: local.dir,
+          sort_remote_key: remote.key,
+          sort_remote_dir: remote.dir,
+        }
+        await SaveSftpUI(payload)
+      })
     },
   },
 })

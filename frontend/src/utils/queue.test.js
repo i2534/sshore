@@ -5,6 +5,7 @@ import { statusClass, summarizeQueue, directionArrow, failureText,
   applyProgress, TRANSFER_PROGRESS_EVENT, PART_MARKER,
   outcomeStatus, applyOutcome, applyCancelResult, applyBatchCancel, shouldDispatch, hasCancelled,
   rowNote, rowProgressText, barModel,
+  displayStatus, elapsedOf, pushTransfer, cancelPendingBatch, abortPendingForHost,
   CANCELLED_LATE_TEXT, CANCELLING_TEXT, CANCEL_FAILED_TEXT, WAITING_FRAME_TEXT, SCANNING_TEXT } from './queue'
 
 const src = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf8')
@@ -536,5 +537,61 @@ describe('hasCancelled：整批取消判定', () => {
   it('空批与 null 判为假（不把"什么都没做"当成取消）', () => {
     expect(hasCancelled([])).toBe(false)
     expect(hasCancelled(null)).toBe(false)
+  })
+})
+
+describe('排队状态 / 计时 / 队列上限', () => {
+  it('displayStatus：pending 的运行项显示「排队中」，其余沿用原状态', () => {
+    expect(displayStatus({ status: '处理中', pending: true })).toBe('排队中')
+    expect(displayStatus({ status: '处理中', pending: false })).toBe('处理中')
+    expect(displayStatus({ status: '完成' })).toBe('完成')
+    expect(displayStatus(null)).toBe('')
+  })
+
+  it('elapsedOf：排队项不把等待时间算进耗时；运行项从 startedAt 起算；终态用冻结值', () => {
+    expect(elapsedOf({ status: '处理中', pending: true, startedAt: 1000 }, 100000)).toBe(0)
+    expect(elapsedOf({ status: '处理中', pending: false, startedAt: 1000 }, 6000)).toBe(5)
+    expect(elapsedOf({ status: '处理中', pending: false, startedAt: 0 }, 6000)).toBe(0)
+    expect(elapsedOf({ status: '完成', startedAt: 1000, elapsed: 7 }, 999999)).toBe(7)
+    expect(elapsedOf(null, 1000)).toBe(0)
+  })
+
+  it('pushTransfer：超过上限只回收最旧的终态项，进行中/排队项保留', () => {
+    const list = []
+    for (let i = 0; i < 5; i++) pushTransfer(list, { name: 'old' + i, status: '完成' }, 5)
+    const running = { name: 'run', status: '处理中', pending: false }
+    const queued = { name: 'q', status: '处理中', pending: true }
+    pushTransfer(list, running, 5)
+    pushTransfer(list, queued, 5)
+    pushTransfer(list, { name: 'new', status: '完成' }, 5)
+    expect(list.length).toBe(5)
+    expect(list.some((t) => t.name === running.name)).toBe(true)
+    expect(list.some((t) => t.name === queued.name)).toBe(true)
+    expect(list.some((t) => t.name === 'old0')).toBe(false) // 最旧终态被回收
+  })
+
+  it('pushTransfer：全是进行中项时宁可暂时超限，也不隐藏用户正在等待的任务', () => {
+    const list = Array.from({ length: 3 }, (_, i) => ({ name: 'r' + i, status: '处理中' }))
+    pushTransfer(list, { name: 'r3', status: '处理中' }, 3)
+    expect(list.length).toBe(4)
+  })
+
+  it('cancelPendingBatch / abortPendingForHost：只取消未派发的排队项，不动在飞项与其它主机', () => {
+    const pendingA = { id: 't1-1', host: 'A', status: '处理中', pending: true }
+    const inflightA = { id: 't1-0', host: 'A', status: '处理中', pending: false }
+    const pendingB = { id: 't2-0', host: 'B', status: '处理中', pending: true }
+    const list = [inflightA, pendingA, pendingB]
+    const cancelled = abortPendingForHost(list, 'B')
+    expect(cancelled).toEqual([pendingA])
+    expect(pendingA.status).toBe('取消')
+    expect(pendingA.batchAborted).toBe(true)
+    expect(inflightA.status).toBe('处理中')
+    expect(pendingB.status).toBe('处理中')
+    // 同批取消：in-flight 不受影响
+    const batch = [{ id: 't9-0', host: 'A', status: '处理中', pending: false }, { id: 't9-1', host: 'A', status: '处理中', pending: true }]
+    const c2 = cancelPendingBatch(batch)
+    expect(c2).toEqual([batch[1]])
+    expect(batch[0].status).toBe('处理中')
+    expect(batch[1].status).toBe('取消')
   })
 })

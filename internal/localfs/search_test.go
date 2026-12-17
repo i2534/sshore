@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -94,5 +95,59 @@ func TestSearchSkipsSymlinkTargets(t *testing.T) {
 		if h.Path == "link/outside.log" {
 			t.Fatalf("must not follow symlinked dirs: %+v", hits)
 		}
+	}
+}
+
+// L4: 根不存在 / 不是目录 / 不可读必须以 error 返回，不能降格成 skipped 计数。
+func TestSearchRootErrors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "no-such-dir")
+	if _, _, _, err := Search(context.Background(), missing, "*", SearchOpts{}); err == nil {
+		t.Fatal("根不存在必须返回 error")
+	}
+	f := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := Search(context.Background(), f, "*", SearchOpts{}); err == nil {
+		t.Fatal("根不是目录必须返回 error")
+	}
+}
+
+func TestSearchUnreadableRootReturnsError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 无 unix 目录权限位语义")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root 下 CAP_DAC_OVERRIDE 会绕过权限")
+	}
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+	if _, _, _, err := Search(context.Background(), root, "*", SearchOpts{}); err == nil {
+		t.Fatal("根不可读必须返回 error")
+	}
+}
+
+// 根是目录符号链接时应解析后正常搜索（不跟随嵌套链接，但根本身可用）。
+func TestSearchRootDirectorySymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 创建软链需要额外权限")
+	}
+	realRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(realRoot, "a.log"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(t.TempDir(), "linkroot")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	hits, _, _, err := Search(context.Background(), linkRoot, "*.log", SearchOpts{MaxDepth: 3, Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 1 || hits[0].Path != "a.log" {
+		t.Fatalf("hits = %+v", hits)
 	}
 }

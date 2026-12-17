@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"sshore/internal/pathguard"
 )
 
 // SafeRelPath 校验来自远端的相对路径并归一化。远端能回传任意文件名，
@@ -47,6 +49,14 @@ func SafeRelPath(rel string) (string, bool) {
 	clean := path.Clean(norm)
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", false
+	}
+	// H4：逐分量施加 Windows 分量守卫（尾随空格/点、保留设备名、<>"|?* 等）。
+	// Win32 会把 ".. " / ".. ." 剥离成 ".." 逃出本地根，也会把 CON/NUL 等当设备；
+	// 同步目标可能落在 Windows，因此与现有 ":" 规则一样做平台无关的拒绝。
+	for _, comp := range strings.Split(clean, "/") {
+		if err := pathguard.ValidateComponent(comp, "windows"); err != nil {
+			return "", false
+		}
 	}
 	return clean, true
 }

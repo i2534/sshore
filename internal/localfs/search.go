@@ -2,7 +2,9 @@ package localfs
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -29,11 +31,30 @@ func Search(ctx context.Context, root, pattern string, o SearchOpts) ([]Hit, int
 		o.Limit = 500
 	}
 	root = filepath.Clean(root)
+	// L4：根不存在/不可读/不是目录必须作为 error 返回，不能降格成「N 个目录不可读」的
+	// 普通计数（调用方会误以为搜索成功完成且没有匹配）。
+	st, statErr := os.Stat(root)
+	if statErr != nil {
+		return nil, 0, false, statErr
+	}
+	if !st.IsDir() {
+		return nil, 0, false, fmt.Errorf("搜索根不是目录: %s", root)
+	}
+	// 根是目录符号链接时先解析成真实目录，否则 WalkDir 按 Lstat 只会把它当普通项、不递归。
+	if isLink, lerr := IsLinkLike(root); lerr == nil && isLink {
+		if resolved, rerr := ResolveRealPath(root); rerr == nil {
+			root = resolved
+		}
+	}
 	hits := []Hit{}
 	skipped := 0
 	truncated := false
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if p == root {
+				// 根错误（竞态下被删/权限变化）原样返回，不混进 skipped。
+				return err
+			}
 			skipped++
 			if d != nil && d.IsDir() {
 				return fs.SkipDir

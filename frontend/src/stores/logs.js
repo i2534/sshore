@@ -6,6 +6,9 @@ export const useLogStore = defineStore('logs', {
     cap: 1000,
     filterSource: '',
     filterLevel: '',
+    // 每个视图独立的过滤状态（forward/sync/sftp），不再用一个全局 filterSource 串台。
+    // 无 scope 的旧调用（RuleCard 单测 / 旧组件）继续走上面的 filterSource/filterLevel。
+    filters: {},
   }),
   getters: {
     filtered(state) {
@@ -14,6 +17,14 @@ export const useLogStore = defineStore('logs', {
       if (state.filterLevel) out = out.filter(l => l.level === state.filterLevel)
       return out
     },
+    sourceFor: (state) => (scope) => {
+      if (!scope) return state.filterSource
+      return (state.filters[scope] && state.filters[scope].source) || ''
+    },
+    levelFor: (state) => (scope) => {
+      if (!scope) return state.filterLevel
+      return (state.filters[scope] && state.filters[scope].level) || ''
+    },
   },
   actions: {
     add(evt) {
@@ -21,5 +32,19 @@ export const useLogStore = defineStore('logs', {
       if (this.logs.length > this.cap) this.logs.splice(0, this.logs.length - this.cap)
     },
     clear() { this.logs = [] },
+    setFilterSource(scope, source) {
+      const value = source == null ? '' : String(source)
+      if (!scope) { this.filterSource = value; return }
+      this.filters = { ...this.filters, [scope]: { ...(this.filters[scope] || { level: '' }), source: value } }
+    },
+    setFilterLevel(scope, level) {
+      const value = level == null ? '' : String(level)
+      if (!scope) { this.filterLevel = value; return }
+      this.filters = { ...this.filters, [scope]: { ...(this.filters[scope] || { source: '' }), level: value } }
+    },
+    toggleFilterSource(scope, id) {
+      const cur = this.sourceFor(scope)
+      this.setFilterSource(scope, cur === id ? '' : id)
+    },
   },
 })

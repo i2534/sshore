@@ -1,8 +1,13 @@
 package importer
 
 import (
+	"net"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+
+	"sshore/internal/forward"
 )
 
 func TestParseLocalMultiple(t *testing.T) {
@@ -66,7 +71,7 @@ func TestParseBracketedIPv6Specs(t *testing.T) {
 		t.Fatalf("want 1 tunnel got %d: %+v", len(tunnels), tunnels)
 	}
 	t0 := tunnels[0]
-	if t0.Mode != "dynamic" || t0.ListenBind != "[::1]" || t0.ListenPort != 1080 {
+	if t0.Mode != "dynamic" || t0.ListenBind != "::1" || t0.ListenPort != 1080 {
 		t.Fatalf("dynamic ipv6 tunnel wrong: %+v", t0)
 	}
 
@@ -78,7 +83,7 @@ func TestParseBracketedIPv6Specs(t *testing.T) {
 		t.Fatalf("want 1 tunnel got %d: %+v", len(tunnels), tunnels)
 	}
 	t0 = tunnels[0]
-	if t0.Mode != "local" || t0.ListenBind != "[::1]" || t0.ListenPort != 8080 || t0.TargetHost != "db" || t0.TargetPort != 80 {
+	if t0.Mode != "local" || t0.ListenBind != "::1" || t0.ListenPort != 8080 || t0.TargetHost != "db" || t0.TargetPort != 80 {
 		t.Fatalf("local 4-part ipv6 tunnel wrong: %+v", t0)
 	}
 
@@ -90,7 +95,7 @@ func TestParseBracketedIPv6Specs(t *testing.T) {
 		t.Fatalf("want 1 tunnel got %d: %+v", len(tunnels), tunnels)
 	}
 	t0 = tunnels[0]
-	if t0.Mode != "local" || t0.ListenPort != 8080 || t0.TargetHost != "[::1]" || t0.TargetPort != 80 {
+	if t0.Mode != "local" || t0.ListenPort != 8080 || t0.TargetHost != "::1" || t0.TargetPort != 80 {
 		t.Fatalf("local 3-part ipv6 tunnel wrong: %+v", t0)
 	}
 }
@@ -118,7 +123,7 @@ func TestParseCombinedQuotedIPv6UserAtHost(t *testing.T) {
 		t.Fatalf("want 1 tunnel got %d: %+v", len(tunnels), tunnels)
 	}
 	t0 := tunnels[0]
-	if t0.Mode != "local" || t0.ListenPort != 8080 || t0.TargetHost != "[::1]" || t0.TargetPort != 80 || t0.Host != "myhost" || t0.User != "alice" {
+	if t0.Mode != "local" || t0.ListenPort != 8080 || t0.TargetHost != "::1" || t0.TargetPort != 80 || t0.Host != "myhost" || t0.User != "alice" {
 		t.Fatalf("combined tunnel wrong: %+v", t0)
 	}
 }
@@ -178,5 +183,82 @@ func TestParseRejectsEmptyTargetHost(t *testing.T) {
 	}
 	if _, err := Parse("ssh -N -L 127.0.0.1:23080::3080 ai"); err == nil {
 		t.Fatal("4-part spec with empty target host must be rejected")
+	}
+}
+
+// H6 交叉回归：导入的带方括号 IPv6 隧道 → 存裸地址 → 启动预检与 ssh 参数
+// 构造必须全链路一致（CheckLocalPort 可绑定、BuildArgs 产出合法方括号 spec）。
+func TestImportedIPv6TunnelWorksWithForwardPrecheckAndBuildArgs(t *testing.T) {
+	ln, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("本机无 IPv6 回环，跳过: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	cmd := "ssh -N -L \"[::1]:" + strconv.Itoa(port) + ":db:80\" host"
+	tunnels, err := Parse(cmd)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(tunnels) != 1 {
+		t.Fatalf("want 1 tunnel got %d: %+v", len(tunnels), tunnels)
+	}
+	tr := tunnels[0]
+	if tr.ListenBind != "::1" {
+		t.Fatalf("ListenBind 必须存裸地址 ::1，got %q", tr.ListenBind)
+	}
+	if !forward.CheckLocalPort(tr.ListenBind, tr.ListenPort) {
+		t.Fatalf("导入后 CheckLocalPort(%q, %d) 必须为 true（IPv6 方括号已归一化）", tr.ListenBind, tr.ListenPort)
+	}
+	args := forward.BuildArgs(tr)
+	wantSpec := "[" + tr.ListenBind + "]:" + strconv.Itoa(port) + ":db:80"
+	found := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-L" && args[i+1] == wantSpec {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("BuildArgs 缺少期望 spec %q，got %v", wantSpec, args)
+	}
+}
+
+// H6 交叉回归：目标侧 IPv6 方括号导入后存裸地址；BuildArgs 对称补回方括号。
+func TestImportedIPv6TargetHostBuildArgs(t *testing.T) {
+	tunnels, err := Parse(`ssh -N -L "127.0.0.1:18080:[::1]:8080" host`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	tr := tunnels[0]
+	if tr.TargetHost != "::1" || tr.ListenBind != "127.0.0.1" {
+		t.Fatalf("IPv6 目标主机必须存裸地址，got bind=%q target=%q", tr.ListenBind, tr.TargetHost)
+	}
+	args := forward.BuildArgs(tr)
+	wantSpec := "127.0.0.1:18080:[::1]:8080"
+	idx := -1
+	for i := range args {
+		if args[i] == "-L" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx+1 >= len(args) {
+		t.Fatalf("BuildArgs 未产出 -L: %v", args)
+	}
+	if !reflect.DeepEqual(args[idx:idx+2], []string{"-L", wantSpec}) {
+		t.Fatalf("BuildArgs -L spec = %v, want %q", args[idx:idx+2], wantSpec)
+	}
+	// 远端模式同理。
+	tr.Mode = "remote"
+	argsR := forward.BuildArgs(tr)
+	found := false
+	for i := 0; i+1 < len(argsR); i++ {
+		if argsR[i] == "-R" && argsR[i+1] == wantSpec {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("remote BuildArgs 缺少期望 spec %q，got %v", wantSpec, argsR)
 	}
 }

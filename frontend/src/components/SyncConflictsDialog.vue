@@ -61,7 +61,7 @@ function fmtSize(n) {
           </div>
           <div class="btns">
             <button v-for="a in ACTIONS" :key="c.rel_path + '-' + a" class="ghost"
-              @click="emit('resolve', { rel: c.rel_path, action: a })">
+              :disabled="busy" @click="emit('resolve', { rel: c.rel_path, action: a })">
               {{ conflictActionLabel(a) }}
             </button>
           </div>

@@ -14,12 +14,13 @@ import AppDialog from '../components/AppDialog.vue'
 import ConflictDialog from '../components/ConflictDialog.vue'
 import * as sel from '../utils/selection'
 import { copyTargetNames, copyPayload } from '../utils/copy'
-import { join as localJoin, parentOf as localParent, joinRel, splitPath } from '../utils/localpath'
+import { join as localJoin, parentOf as localParent, joinRel, splitPath, validateEntryName } from '../utils/localpath'
 import { actionFor } from '../utils/keys'
 import { clampLogHeight, LOG_DEFAULT_H } from '../utils/logpane'
 import { planTasks, classify, applyPolicy, needsConfirm, summarize, copyName, nextTransferSeq, transferID } from '../utils/batch'
 import { failureText, isInternalTempName, applyProgress, TRANSFER_PROGRESS_EVENT,
-  applyOutcome, applyCancelResult, applyBatchCancel, shouldDispatch, hasCancelled } from '../utils/queue'
+  applyOutcome, applyCancelResult, applyBatchCancel, shouldDispatch, hasCancelled,
+  pushTransfer, cancelPendingBatch, abortPendingForHost } from '../utils/queue'
 import { payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto } from '../utils/dnd'
 import { setSystemDropHandler } from '../utils/systemDrop'
 import { EventsOn } from '../../wailsjs/runtime/runtime'
@@ -103,16 +104,17 @@ async function dispatchTransfer(rec) {
   rec.filesDone = undefined
   rec.filesTotal = undefined
   rec.phase = ''
-  // 主机身份快照（审核 F21）：回同步 connected 必须带守卫 —— await 期间用户可能已经切了主机，
-  // 把新主机写成"已连接"就是撒谎。
-  const h = host.value
+  // 主机身份快照（审核 H8/F21）：整次派发（含绑定首参 host 参数）只用发起时捕获的主机，
+  // 绝不读实时 host.value —— await 期间用户切主机，在途/重试项不得打到新主机。
+  const h = rec.host || host.value
+  if (!rec.host) rec.host = h
   rec.startedAt = Date.now()
   let endedAt = 0 // 终态时刻在 catch 首行锁定：探活/重连最长约 15s，不得算进「耗时」（T13 复核 Minor）
   try {
     if (rec.direction === 'download') {
-      await (rec.isDir ? SftpGetDir(rec.id, host.value, '', rec.src, rec.dst, rec.resume, rec.partPath) : SftpGet(rec.id, host.value, '', rec.src, rec.dst, rec.resume, rec.partPath))
+      await (rec.isDir ? SftpGetDir(rec.id, h, '', rec.src, rec.dst, rec.resume, rec.partPath) : SftpGet(rec.id, h, '', rec.src, rec.dst, rec.resume, rec.partPath))
     } else {
-      await (rec.isDir ? SftpPutRecursive(rec.id, host.value, '', rec.src, rec.dst, rec.resume, rec.partPath) : SftpPut(rec.id, host.value, '', rec.src, rec.dst, rec.resume, rec.partPath))
+      await (rec.isDir ? SftpPutRecursive(rec.id, h, '', rec.src, rec.dst, rec.resume, rec.partPath) : SftpPut(rec.id, h, '', rec.src, rec.dst, rec.resume, rec.partPath))
     }
     // 终态决策在 queue.js 的 applyOutcome（唯一落点，单测同函数）：操作返回 nil = 已提交，
     // 即使 Cancel 返回过 true（提交已完成的窄窗口，Task 10 评审有真协议探测），也必须渲染为
@@ -129,7 +131,7 @@ async function dispatchTransfer(rec) {
     // 取消语义优先（审核 FF15a）：用户主动取消导致的失败不该被归因为"连接已失效"，
     // 否则会白跑一次探活，真断链时还会把"取消"也拖进重连。其余失败归口复核（D14）。
     if (rec.cancelRequested) err(e)
-    else await remoteOpFailed(e)
+    else await remoteOpFailed(e, h)
   }
   rec.elapsed = Math.floor(((endedAt || Date.now()) - rec.startedAt) / 1000)
   return rec.status
@@ -160,29 +162,34 @@ async function cancelTransfer(rec) {
 // 重试：整项重跑，resume=false。旧 partPath 仍传给后端，让后端先删同名 .part 再重来。
 async function retryItem(rec) {
   if (!rec || !rec.id) return
+  const h = rec.host || host.value
   const keep = rec.partPath
   rec.resume = false
   rec.partPath = keep
   await dispatchTransfer(rec)
-  await (rec.direction === 'download' ? loadLocal() : loadRemote())
+  if (rec.direction === 'download') await loadLocal()
+  else if (host.value === h) await loadRemote()
 }
 
 // 续传：从已保存的 .part 锚点续写（仅单文件项提供该按钮）。
 async function resumeItem(rec) {
   if (!rec || !rec.id || !rec.partPath || rec.isDir) return
+  const h = rec.host || host.value
   rec.resume = true
   await dispatchTransfer(rec)
-  await (rec.direction === 'download' ? loadLocal() : loadRemote())
+  if (rec.direction === 'download') await loadLocal()
+  else if (host.value === h) await loadRemote()
 }
 
 // 清理：立即删掉该项的 .part（对 7 天崩溃清理窗口的补偿，D14）。失败只提示、不抛。
 async function cleanItem(rec) {
   if (!rec || !rec.partPath) return
+  const h = rec.host || host.value
   try {
     if (rec.direction === 'download') await DeleteLocal(rec.partPath)
     // V7：partPath 属于发起上传那台主机（rec.host），绝不能用当前 host.value —— 切主机后会删错机器。
     // 旧记录无 host 字段时兜底当前主机，保持现状语义。
-    else await SftpRemove(rec.host || host.value, '', rec.partPath)
+    else await SftpRemove(h, '', rec.partPath)
     rec.partPath = ''
     logStore.add({ source_id: 'sftp', source_type: 'sftp', level: 'info', ts: new Date().toISOString(), message: '已清理临时文件 ' + rec.src })
   } catch (e) {
@@ -190,7 +197,7 @@ async function cleanItem(rec) {
     // 任何"函数里有没有裸 err(e)"的口径都看不见它。按 rec.direction 分派：
     // download = 本地的 DeleteLocal（保持既有文案），upload = 远程 ⇒ 归口复核。
     if (rec.direction === 'download') err('清理临时文件失败：' + String((e && e.message) || e))
-    else await remoteOpFailed(e)
+    else await remoteOpFailed(e, h)
   }
 }
 
@@ -205,26 +212,27 @@ const menu = ref({ visible: false, x: 0, y: 0, pane: 'remote', item: null })
 const dialog = ref({ visible: false, mode: 'confirm', title: '', message: '', placeholder: '', initial: '' })
 let dialogResolve = null
 
-function openConfirm(title, message) {
+function settleDialog(value) {
+  dialog.value.visible = false
+  if (dialogResolve) { const resolve = dialogResolve; dialogResolve = null; resolve(value) }
+}
+// 同一时间只允许一个未决对话框：若旧 Promise 尚未结算就再次打开（旧版会直接覆盖
+// dialogResolve 导致前一个 await 永久悬挂），先把旧的按取消结算，再挂新的。
+function openDialog(state) {
+  if (dialogResolve) { const prev = dialogResolve; dialogResolve = null; prev(null) }
   return new Promise((resolve) => {
-    dialog.value = { visible: true, mode: 'confirm', title, message, placeholder: '', initial: '' }
+    dialog.value = { ...state, visible: true }
     dialogResolve = resolve
   })
+}
+function openConfirm(title, message) {
+  return openDialog({ mode: 'confirm', title, message, placeholder: '', initial: '' })
 }
 function openPrompt(title, message, initial) {
-  return new Promise((resolve) => {
-    dialog.value = { visible: true, mode: 'prompt', title, message, placeholder: '', initial: initial || '' }
-    dialogResolve = resolve
-  })
+  return openDialog({ mode: 'prompt', title, message, placeholder: '', initial: initial || '' })
 }
-function onDialogOk(value) {
-  dialog.value.visible = false
-  if (dialogResolve) { dialogResolve(value || true); dialogResolve = null }
-}
-function onDialogCancel() {
-  dialog.value.visible = false
-  if (dialogResolve) { dialogResolve(null); dialogResolve = null }
-}
+function onDialogOk(value) { settleDialog(value || true) }
+function onDialogCancel() { settleDialog(null) }
 
 // remote pane request sequence：任何新请求或切换主机都自增，
 // 过期响应直接丢弃，防止旧主机/旧目录的结果污染当前视图（M3）。
@@ -256,6 +264,9 @@ async function info(msg) {
 // 这类赋值形态匹配，写成 ref 会红，而 ref 恒真的误用会让探活/重连被静默短路。
 let probing = false // 只防"探针并发"（管探活那一段）
 let recovering = false // 防"反复切标签叠加重连"（管重连那一段）；两个标志各管一段，缺一不可
+// 连接代际：disconnect / 切主机时自增，作废在途的 connect/syncConnection 结果，
+// 避免断开后旧握手晚到又把 connected 置回 true（H8：断开/切主机作废在途请求）。
+let connEpoch = 0
 // 客户端超时兜底（spec §8.3，15s：覆盖后端最坏预算并留余量）
 const PROBE_TIMEOUT_MS = 15000
 
@@ -290,14 +301,15 @@ async function probeTimed(h) {
 // `!connected.value` 早退（自审修正 7）：那是"连接本身刚失败"的场景（例如自愈过程中重连失败），
 // 此时再探活/再重连只会打出第二轮无意义尝试。probing 只管探针并发，管不住
 // "探针 A 失败后重连还在跑、探针 B 又失败"的重入 —— 那一段由 recovering 管。
-async function verifyRemote() {
-  const h = host.value
-  if (!h || !connected.value || probing) return
+async function verifyRemote(h = host.value) {
+  if (!h || host.value !== h || !connected.value || probing) return
   probing = true
   try {
     // === 'lost' 是硬要求（本计划最重要的 Blocking 修正）：三态是字符串，把探活结果当布尔取反
     // 再判断（在 'ok'/'lost'/'unknown' 下恒为 false）会让自愈永不触发。
-    if ((await probeTimed(h)) === 'lost') await recoverConnection(h)
+    const state = await probeTimed(h)
+    if (host.value !== h) return // 探活期间已切主机：结果作废，绝不清理/重连新主机
+    if (state === 'lost' && connected.value) await recoverConnection(h)
   } finally {
     probing = false
   }
@@ -306,14 +318,14 @@ async function verifyRemote() {
 // 远程操作失败的统一归口：先记后端原始报错原文（绝不丢 e），再复核链路（可能触发一次自愈）。
 // **自身永不 reject**：loadRemote 里是浮动调用（void Promise.resolve().then(...)），
 // 这里一旦抛出就是 unhandled rejection —— 视图没有任何调用点能接住它。故两级兜错。
-async function remoteOpFailed(e) {
+async function remoteOpFailed(e, h = host.value) {
   try {
     await err(e)
   } catch {
     // 日志系统自身故障也不能因此跳过链路复核
   }
   try {
-    await verifyRemote()
+    await verifyRemote(h)
   } catch (e2) {
     try { await err(e2) } catch { /* 连补记都失败就只能沉默：绝不外泄 rejection */ }
   }
@@ -323,22 +335,30 @@ async function remoteOpFailed(e) {
 // 只重连一次：不循环、不起定时器；recovering 幂等，防反复切标签叠加出多轮重连。
 async function recoverConnection(h) {
   if (recovering) return
+  if (!h) return
   recovering = true
+  const epoch = connEpoch
   try {
+    if (host.value !== h || epoch !== connEpoch) return // 入口即已切走/断开：只操作传入主机
     await warn('远端连接已失效（主机休眠或网络中断），正在重连…')
+    if (host.value !== h || epoch !== connEpoch) return
     // 清粘性意图是必须的（spec §8.2）：后端探针经 AcquireList → markSessionConnected 会把
     // 粘性 Connected 置 true，"探针说失效"与"粘性已置位"会同时成立，不清就会翻回"已连接"。
     // 断开失败静默（§10）：它的失败不影响后面的重新握手。
     try { await SftpDisconnect(h) } catch { /* 清理失败不中断自愈 */ }
+    if (host.value !== h || epoch !== connEpoch) return // 断开 await 期间切主机/断开：不能清空新主机的列表/选中
     connected.value = false
     remoteItems.value = []
     sel.clear(remoteSelection) // 与 disconnect() 的降级形态一致 ⇒ §5.3 置灰规则自动生效
+    pendingPath.value = ''
+    pendingHome.value = false
     // 不写 pendingPath（v1.7 修正 / 审核 F6）：pendingPath 是落点优先级 1，把记忆值塞进去会让
     // resolveRemoteTarget 返回 fromMemory === false ⇒ §6.5「仅来自记忆才回落 home」在自愈路径
     // 永不触发（R3 承诺失效）。什么都不设才对：下面的重连会在优先级 3 自取同一记忆值。
+    if (host.value !== h || epoch !== connEpoch) return
     await connect()
     // 用户已切主机：静默早退，不记「重连失败」（那条日志是噪音且误导，spec §8.3 步骤 6 例外）
-    if (host.value !== h) return
+    if (host.value !== h || epoch !== connEpoch) return
     // connect() 不返回值也不 rethrow ⇒ 成功/失败判据只能是 connected.value（审核 FF14）
     if (connected.value) await info('已重新连接 ' + h)
     else await err('重连失败：连接未建立，请手动点「连接」')
@@ -351,32 +371,42 @@ async function recoverConnection(h) {
 // 序号守卫、loading、最近路径三项绝不塞进来（审核 F23）：goRemote/goLocal 的
 // 「旧响应丢弃 + 失败整体回滚」靠调用点自己自增序号与回滚；fetch* 若也动这些，
 // 一个过期的失败响应就会把目录回滚成旧值。
-async function fetchRemote(target) {
-  return (await SftpList(host.value, '', target || '/')) || []
+async function fetchRemote(target, h = host.value) {
+  return (await SftpList(h, '', target || '/')) || []
 }
 
 async function loadRemote() {
-  if (!host.value) return
+  const h = host.value
+  if (!h) return
+  const target = remotePath.value || '/'
+  // 快照当前路径/列表：加载失败时整体回滚，避免路径与列表脱节（H8/M9）。
+  const prevPath = remotePath.value
+  const prevItems = remoteItems.value
   const seq = ++remoteSeq
   remoteLoading.value = true
   try {
-    const items = await fetchRemote(remotePath.value || '/')
-    if (seq === remoteSeq) remoteItems.value = items // 已被更新请求取代则丢弃
+    const items = await fetchRemote(target, h)
+    if (seq !== remoteSeq || host.value !== h) return // 已被更新请求/切主机取代则丢弃
+    remoteItems.value = items
     // 审核 F10：双击进目录（openRemote）与工具栏刷新都只经这里，不补记则最常用的手势
     // 永远不写 last_remote_dirs（本地侧 loadLocal 本来就记，这正是两侧不对称的来源）。
     // 不增加写盘：locations.addRemoteRecent 有队首短路，记录无变化时不发 IPC。
     // 记账独立兜错（顺序不变：取列表成功后才记，且同受 seq 守卫）：写盘失败是本地 IO
     // 故障、不是链路信号，混进外层 catch 会把"后端写盘失败"误诊成"连接已断"，白跑一次探活/重连。
-    if (seq === remoteSeq) {
-      try { await locations.addRemoteRecent(host.value, remotePath.value) } catch (e) { err(e) }
-    }
+    try { await locations.addRemoteRecent(h, target) } catch (e) { err(e) }
   }
   // 审核 F5：本轮语义变更 —— 记原文 + 一次探活复核（可能自愈），不再只是 err(e)。
   // 故意不 await：探活最多 15s，await 会把 loading 与调用方（如 runBatch 收尾）一起拖住。
   // 但"不 await"绝不能变成"外泄 rejection"：调用点（openRemote / 工具栏刷新 / removeSelected…）
   // 都不接住 loadRemote()，这里同步抛出（T13 落地 remoteOpFailed 之前它是未定义标识符）就会
   // 直接变成 unhandled rejection。故把调用放进一条内部已终结的 Promise 链，rejection 一律落进 err。
-  catch (e) { void Promise.resolve().then(() => remoteOpFailed(e)).catch(err) }
+  catch (e) {
+    if (seq === remoteSeq && host.value === h) {
+      remotePath.value = prevPath
+      remoteItems.value = prevItems
+      void Promise.resolve().then(() => remoteOpFailed(e, h)).catch(err)
+    }
+  }
   finally { if (seq === remoteSeq) remoteLoading.value = false }
 }
 
@@ -389,7 +419,9 @@ async function onSort(pane, { key, dir }) {
 // Host dropdown change: reset connection state, do NOT auto-connect.
 function onHostChange() {
   remoteSeq++ // 使在途的远程请求全部过期
+  connEpoch++ // 使在途的 connect/syncConnection/自愈全部过期
   connected.value = false
+  remoteLoading.value = false // 复位 loading，避免旧主机在途请求把新主机永久停在加载态
   remoteItems.value = []
   sel.clear(remoteSelection)
   // V6：pendingPath/pendingHome 是属于**旧主机**的落点意图，切主机即作废。
@@ -397,22 +429,26 @@ function onHostChange() {
   // （connect 的主机守卫在消费 pending 之后，挡不住这种泄漏）。
   pendingPath.value = ''
   pendingHome.value = false
+  // 作废属于旧主机且尚未派发的排队传输项：切主机后既不误派发，也不让它们永远停在排队中。
+  abortPendingForHost(transfers.value, host.value)
 }
 
 async function connect() {
   const h = host.value
   if (!h) return
+  const epoch = connEpoch
   // B4 / 审核 F8：load() 未完成时点「连接」拿不到记忆路径（幂等重试即可）。
   // 必须 catch：load() 会 reject，裸 await 会让这里的失败变成未捕获拒绝、
   // 连接按钮"点了没反应"。加载失败仍继续（回落到 home）。
   if (!sftpui.loaded) await sftpui.load().catch(err)
+  if (host.value !== h || epoch !== connEpoch) return
   try {
     await SftpConnect(h)
-    if (host.value !== h) return // await 期间已切换主机，丢弃结果
+    if (host.value !== h || epoch !== connEpoch) return // await 期间已切换主机/断开，丢弃结果
     // SftpHome 失败沿用既有回落（内层静默；外层 catch 覆盖，spec §8.4 排除清单）
     let home = '/'
     try { home = await SftpHome(h) } catch { home = '/' }
-    if (host.value !== h) return
+    if (host.value !== h || epoch !== connEpoch) return
     // §6.4 B5：落点决策只有 resolveRemoteTarget 一个实现（connect 与 syncConnection 共用）。
     // 必须传 .value（审核 F17）：传 ref 对象会恒为真值，把 ref 当路径交给后端。
     const target = resolveRemoteTarget({
@@ -430,14 +466,18 @@ async function connect() {
     // 用户显式指定的路径（pendingPath/pendingHome）失败仍按既有失败语义处理，绝不偷偷改道。
     if (target.fromMemory && target.path !== home) {
       try {
-        await fetchRemote(target.path)
+        await fetchRemote(target.path, h)
       } catch (e) {
+        if (host.value !== h || epoch !== connEpoch) return
         remotePath.value = home
-        await fetchRemote(home) // 回落本身也失败 ⇒ 抛给外层 catch（不二次回落）
+        await fetchRemote(home, h) // 回落本身也失败 ⇒ 抛给外层 catch（不二次回落）
+        if (host.value !== h || epoch !== connEpoch) return
         warn('上次的远程目录 ' + target.path + ' 已不可用，已回到 ' + home)
       }
     }
+    if (host.value !== h || epoch !== connEpoch) return
     await loadRemote()
+    if (host.value !== h || epoch !== connEpoch) return
     // 记账（配置写盘）失败不得被外层 catch 判成「连接失败」：只记日志，不改 connected/pending
     // 语义（T11 复核 out-of-scope 观察；与 loadRemote 内的记账同形）。
     try { await locations.addRemoteRecent(h, remotePath.value) } catch (e) { err(e) }
@@ -446,9 +486,11 @@ async function connect() {
     // 失败路径也要消费掉两个 pending 标志（onNavigate 对 pendingPath 的补偿只覆盖它自己那条
     // 调用链；连接按钮 / 位置下拉 / goRemoteHome 留下的标志无人清）：残留会让**下一次**
     // 「连接」落到上一次没成功的 home 或目录，正是 B1/SF4 那类静默失效。
-    pendingPath.value = ''
-    pendingHome.value = false
-    if (host.value === h) connected.value = false
+    if (host.value === h && epoch === connEpoch) {
+      pendingPath.value = ''
+      pendingHome.value = false
+      connected.value = false
+    }
   }
 }
 
@@ -466,39 +508,45 @@ async function goLocal(target) {
   localLoading.value = true
   try {
     const items = await fetchLocal(target || '/')
-    if (seq !== localSeq) return
+    if (seq !== localSeq) return false
     localItems.value = items
     sel.clear(localSelection)
     // 同 goRemote：记账失败不得触发本地面板回滚。
     try { await locations.addLocalRecent(target) } catch (e) { err(e) }
+    return true
   } catch (e) {
-    if (seq !== localSeq) return
+    if (seq !== localSeq) return false
     localPath.value = prevPath
     localItems.value = prevItems
     err('无法打开 ' + target + '：' + String((e && e.message) || e))
+    return false
   } finally { if (seq === localSeq) localLoading.value = false }
 }
 
 // 远程同形；remoteSeq 的过期丢弃语义与 loadRemote 保持一致（旧主机的响应不得污染当前视图）。
 async function goRemote(target) {
+  const h = host.value
+  if (!h) return false
   const prevPath = remotePath.value
   const prevItems = remoteItems.value
   const seq = ++remoteSeq
   remotePath.value = target
   remoteLoading.value = true
   try {
-    const items = await fetchRemote(target || '/')
-    if (seq !== remoteSeq) return
+    const items = await fetchRemote(target || '/', h)
+    if (seq !== remoteSeq || host.value !== h) return false
     remoteItems.value = items
     sel.clear(remoteSelection)
     // 同 connect：记账失败不得触发导航回滚或探活（否则「写盘失败」会被记成「导航失败 + 链路失效」）。
-    try { await locations.addRemoteRecent(host.value, target) } catch (e) { err(e) }
+    try { await locations.addRemoteRecent(h, target) } catch (e) { err(e) }
+    return true
   } catch (e) {
-    if (seq !== remoteSeq) return
+    if (seq !== remoteSeq || host.value !== h) return false
     remotePath.value = prevPath
     remoteItems.value = prevItems
     // §8.4 第 4 项：远程导航失败是"链路可能已失效"的信号之一（D14）⇒ 交给统一归口记原文 + 复核。
-    await remoteOpFailed(e)
+    await remoteOpFailed(e, h)
+    return false
   } finally { if (seq === remoteSeq) remoteLoading.value = false }
 }
 
@@ -507,10 +555,12 @@ async function goRemote(target) {
 // 行为变化（有意）：home 也会记入「最近」。
 async function goRemoteHome() {
   if (!host.value) { err('请先选择主机'); return }
+  const h = host.value
   if (!connected.value) { pendingHome.value = true; await connect(); return }
   let home = '/'
   // §8.4 第 5 项：SftpHome 是纯远程调用，失败同样要复核（它是用户点的动作，不是状态查询）。
-  try { home = await SftpHome(host.value) } catch (e) { await remoteOpFailed(e); return }
+  try { home = await SftpHome(h) } catch (e) { await remoteOpFailed(e, h); return }
+  if (host.value !== h) return
   return goRemote(home)
 }
 
@@ -529,11 +579,12 @@ async function onNavigate(pane, raw) {
   }
   if (r.kind === 'home') return goRemoteHome()
   if (r.kind === 'connect') {
+    const h = host.value
     pendingPath.value = r.path
     await connect()
     // connect() 失败时不改 remotePath、也不清 pendingPath（SftpView.vue:254-257 的既有行为）。
     // 残留的 pendingPath 会让**下一次**成功连接落到上次失败的目录，所以这里显式清掉。
-    if (pendingPath.value === r.path) pendingPath.value = ''
+    if (host.value === h && pendingPath.value === r.path) pendingPath.value = ''
     return
   }
   if (pane === 'local') return goLocal(r.path)
@@ -557,13 +608,25 @@ function bookmarkedFor(pane) {
     b.path === p && (pane === 'local' ? b.scope === 'local' : (b.scope === 'remote' && b.host === host.value)))
 }
 
+let bookmarkBusy = false
 async function toggleBookmark(pane) {
+  // 双去重之一（另一重在 locations store）：写盘在途时忽略重复点击，
+  // 避免并发 AddBookmark 在内存列表里叠出两条相同书签。
+  if (bookmarkBusy) return
   const p = pane === 'local' ? localPath.value : remotePath.value
   if (!p) return
-  const existing = locations.bookmarks.find((b) =>
-    b.path === p && (pane === 'local' ? b.scope === 'local' : (b.scope === 'remote' && b.host === host.value)))
-  if (existing) await locations.removeBookmark(existing.scope, existing.host, existing.path)
-  else await locations.addBookmark({ name: p, scope: pane, host: pane === 'remote' ? host.value : '', path: p })
+  const h = host.value
+  bookmarkBusy = true
+  try {
+    const existing = locations.bookmarks.find((b) =>
+      b.path === p && (pane === 'local' ? b.scope === 'local' : (b.scope === 'remote' && b.host === h)))
+    if (existing) await locations.removeBookmark(existing.scope, existing.host, existing.path)
+    else await locations.addBookmark({ name: p, scope: pane, host: pane === 'remote' ? h : '', path: p })
+  } catch (e) {
+    err(e)
+  } finally {
+    bookmarkBusy = false
+  }
 }
 
 // 双击深搜结果 → 跳到所在目录并选中该项
@@ -572,25 +635,36 @@ async function openHit(hit) {
   // 本地拼回绝对路径时要按基目录的风格输出分隔符（Windows 上是 '\\'）。
   const { dir, name } = splitPath(hit.path)
   if (search.pane === 'local') {
-    if (dir) localPath.value = joinRel(localPath.value, dir)
-    await loadLocal()
+    const target = dir ? joinRel(localPath.value, dir) : localPath.value
+    const ok = await goLocal(target)
+    if (!ok) return
     if (name) sel.single(localSelection, name)
   } else {
+    const h = host.value
+    if (!h) return
     // 远程必须继续用 POSIX 助手：sepOf() 只要发现路径里有反斜杠就返回 '\'，
     // 而远端路径里出现反斜杠是合法的（文件名），joinRel 会产出混合分隔符。
-    if (dir) remotePath.value = posixJoin(remotePath.value, dir)
-    await loadRemote()
+    const target = dir ? posixJoin(remotePath.value, dir) : remotePath.value
+    const ok = await goRemote(target)
+    if (!ok) return
     if (name) sel.single(remoteSelection, name)
   }
   search.visible = false
 }
 
 async function disconnect() {
-  if (!host.value) return
-  try { await SftpDisconnect(host.value) } catch (e) { err(e) }
+  const h = host.value
+  if (!h) return
+  remoteSeq++ // 作废在途远程请求：断开后旧列表响应不得再写回
+  connEpoch++ // 作废在途 connect/syncConnection/自愈
+  remoteLoading.value = false
+  try { await SftpDisconnect(h) } catch (e) { err(e) }
+  if (host.value !== h) return // await 期间已切主机：不能清掉新主机状态
   connected.value = false
   remoteItems.value = []
   sel.clear(remoteSelection)
+  pendingPath.value = ''
+  pendingHome.value = false
 }
 // 取列表的裸函数（与 fetchRemote 同构）：只取列表并抛错，序号/loading/recent 留在调用方。
 async function fetchLocal(target) {
@@ -598,14 +672,23 @@ async function fetchLocal(target) {
 }
 
 async function loadLocal() {
+  const target = localPath.value || '/'
+  const prevPath = localPath.value
+  const prevItems = localItems.value
   const seq = ++localSeq // 与 goLocal 共用序号：任何更新的本地加载都会先作废在途 goLocal，其失败回滚不再发生
   localLoading.value = true
   try {
-    const items = await fetchLocal(localPath.value || '/')
-    if (seq === localSeq) localItems.value = items // 已被更新请求取代则丢弃
-    if (seq === localSeq) await locations.addLocalRecent(localPath.value) // 只在成功时记；条数上限由后端负责
+    const items = await fetchLocal(target)
+    if (seq !== localSeq) return // 已被更新请求取代则丢弃
+    localItems.value = items
+    try { await locations.addLocalRecent(localPath.value) } catch (e) { err(e) } // 只在成功时记；条数上限由后端负责
   }
-  catch (e) { if (seq === localSeq) err(e) } // 过期请求的错误不得污染更新的导航
+  catch (e) {
+    if (seq !== localSeq) return // 过期请求的错误不得污染更新的导航
+    localPath.value = prevPath // 加载失败回滚路径/列表，保持二者同源
+    localItems.value = prevItems
+    err(e)
+  }
   finally { if (seq === localSeq) localLoading.value = false }
 }
 
@@ -627,18 +710,16 @@ async function refreshPane(pane) {
 }
 
 function openRemote(it) {
-  if (it.name === '..') { remotePath.value = posixParentOf(remotePath.value); loadRemote(); sel.clear(remoteSelection); return }
+  if (!it) return
+  if (it.name === '..') return goRemote(posixParentOf(remotePath.value))
   if (!it.isDir) return
-  remotePath.value = posixJoin(remotePath.value, it.name)
-  loadRemote()
-  sel.clear(remoteSelection)
+  return goRemote(posixJoin(remotePath.value, it.name))
 }
 function openLocal(it) {
-  if (it.name === '..') { localPath.value = localParent(localPath.value); loadLocal(); sel.clear(localSelection); return }
+  if (!it) return
+  if (it.name === '..') return goLocal(localParent(localPath.value))
   if (!it.isDir) return
-  localPath.value = localJoin(localPath.value, it.name)
-  loadLocal()
-  sel.clear(localSelection)
+  return goLocal(localJoin(localPath.value, it.name))
 }
 
 // Absolute-path helpers (POSIX-style). '/' is the root; going up stops there.
@@ -766,11 +847,19 @@ function onConflictCancel() { conflict.visible = false; if (conflict.resolve) co
 //   右键单项下载/上传、跨面板单项拖拽 = single → 不弹冲突框，对已存在目标有意直接覆盖；
 //   面板头下拉、多选批量、系统拖入 = batch → 保留 needsConfirm/askConflict 流程。
 async function runBatch({ direction, names, sourceDir, targetDir, sourceItems, systemPaths, gesture = 'batch', hiddenSelected, keepSelection = false, existingNames }) {
+  // 发起时主机快照：本批全部远程绑定与刷新判定只用它，切主机后剩余项中止。
+  const batchHost = host.value
   const sourceSelection = direction === 'upload' ? localSelection : remoteSelection
   const targetItems = direction === 'download' ? visibleLocalItems.value : visibleRemoteItems.value
   const tasks = systemPaths
     ? systemPaths.map((i) => ({ name: i.name, src: i.path, dst: (direction === 'download' ? localJoin : posixJoin)(targetDir, i.name), isDir: i.isDir }))
-    : planTasks({ direction, names, sourceDir, targetDir, isDirMap: (sourceItems || []).reduce((m, it) => (m[it.name] = it.isDir, m), {}) })
+    // Windows 本地面板必须走 localpath.join：上传源与下载目标都按方向选拼接器，绝不硬拼 /。
+    : planTasks({
+      direction, names, sourceDir, targetDir,
+      isDirMap: (sourceItems || []).reduce((m, it) => (m[it.name] = it.isDir, m), {}),
+      joinSource: direction === 'upload' ? localJoin : posixJoin,
+      joinTarget: direction === 'upload' ? posixJoin : localJoin,
+    })
   // hiddenSelected / existingNames 是可注入的覆盖项（复制到剪贴板时用）：
   // 目标目录是本次新建的空目录，既不该拿「用户当前本地目录」判冲突，
   // 也不该为隐藏选中项弹确认框。既有调用点不传 ⇒ 行为完全不变。
@@ -790,32 +879,39 @@ async function runBatch({ direction, names, sourceDir, targetDir, sourceItems, s
     run = clean.concat(applied.run)
   }
   const results = skipped.map((t) => ({ ...t, status: '跳过' }))
-  for (const t of skipped) transfers.value.push({ direction, name: t.name, src: t.src, dst: t.dst, size: 0, status: '跳过', elapsed: 0 })
+  for (const t of skipped) pushTransfer(transfers.value, { direction, name: t.name, src: t.src, dst: t.dst, size: 0, status: '跳过', elapsed: 0 })
   const seq = nextTransferSeq() // 同一批共享前缀 t<seq>-，批内序号从 0 起
   // 每个队列项一个稳定 id（Task 9）：绑定首参是 id（不是 host），进度事件也按 id 关联。
   // 先把整批项挂进队列（未派发的状态也是「处理中」，取消时才能整批停下），再逐项 await。
   const batch = run.map((t, n) => ({
-    id: transferID(seq, n), direction, name: t.name, src: t.src, dst: t.dst,
-    size: 0, status: '处理中', startedAt: Date.now(), partPath: '', resume: false, isDir: !!t.isDir, pending: true,
+    id: transferID(seq, n), direction, name: t.name, sourceName: t.sourceName || t.name, src: t.src, dst: t.dst,
+    size: 0, status: '处理中', startedAt: 0, partPath: '', resume: false, isDir: !!t.isDir, pending: true,
     // V7：记下本批发起时的主机。上传项的 partPath 属于这台主机，切主机后清理仍须删它；
     // 下载项清理走本地 DeleteLocal，host 字段对其无副作用。
-    host: host.value,
+    host: batchHost,
   }))
-  for (const rec of batch) transfers.value.push(rec)
+  for (const rec of batch) pushTransfer(transfers.value, rec)
   for (const rec of batch) {
     // 这一批已被取消：不再派发（已完成项保留，被点的 pending 行与它之后的项已在
     // applyBatchCancel 里定「取消」）。shouldDispatch 是派发判定唯一落点。
     if (!shouldDispatch(rec)) break
+    if (host.value !== batchHost) {
+      // 用户切了主机：本批剩余排队项全部作废，绝不把旧主机路径发往新主机。
+      cancelPendingBatch(batch)
+      break
+    }
     rec.pending = false
     rec.pendingCancel = false
     await dispatchTransfer(rec)
     results.push(rec)
   }
-  await (direction === 'download' ? loadLocal() : loadRemote())
+  if (direction === 'download') await loadLocal()
+  else if (host.value === batchHost) await loadRemote()
   const s = summarize(results)
   logStore.add({ source_id: 'sftp', source_type: 'sftp', level: s.failed ? 'error' : 'info', ts: new Date().toISOString(),
     message: '批量' + direction + ' ' + results.length + ' 项：成功 ' + s.ok + ' 跳过 ' + s.skipped + ' 失败 ' + s.failed })
-  const doneNames = results.filter((r) => r.status === '完成').map((r) => r.name)
+  // 另存副本改名后 rec.name 是新副本名；清选中必须用发起时的 sourceName 才能摘掉原选中项。
+  const doneNames = results.filter((r) => r.status === '完成').map((r) => r.sourceName || r.name)
   // 复制到剪贴板是只读动作（keepSelection=true）：不得清空用户的选中集（设计 §3.3）。
   if (!keepSelection) sel.remove(sourceSelection, doneNames) // 只移除成功项：失败/留在原地的项仍应保持选中（spec §6.4）
   return { ...s, results, cancelled: hasCancelled(batch) } // cancelled 看整批（含未派发的排队项），results 只看已派发项
@@ -902,6 +998,10 @@ async function copyFilesAsObjects(pane, names) {
 
 // 删除（唯一不可撤销的批量动作，单独走确认）
 async function removeSelected(pane) {
+  // 发起时快照：确认框 await 期间用户可能切主机，远程删除必须仍指向发起时那台主机；
+  // 已切主机则中止，绝不把旧路径发往新主机（H8）。
+  const h = host.value
+  const base = pane === 'local' ? (localPath.value || '/') : remotePath.value
   const s = selectionFor(pane)
   const names = [...s.keys]
   if (!names.length) return
@@ -915,17 +1015,18 @@ async function removeSelected(pane) {
     (hasDir ? '（含目录，将递归删除）' : '') + (hidden ? '（其中 ' + hidden + ' 项被过滤隐藏）' : '')
   const ok = await openConfirm('确认删除', msg)
   if (!ok) return
-  const base = pane === 'local' ? (localPath.value || '/') : remotePath.value
+  if (pane === 'remote' && host.value !== h) { await err('已切换主机，取消本次远程删除'); return }
   // V4：本批实际删成功的名字在循环里当场收集，绝不事后扫整条历史队列按名字猜 ——
   // 早前它处同名失败记录会把本次成功删除也牵连进"失败"，让选中集残留幽灵项。
   const removed = []
   for (const n of names) {
+    if (pane === 'remote' && host.value !== h) break // 批量进行中切主机：中止剩余项
     const full = pane === 'local' ? localJoin(base, n) : posixJoin(base, n)
     const rec = { direction: pane === 'local' ? 'move' : 'download', name: n, src: full, dst: '', size: 0, status: '处理中', startedAt: Date.now() }
-    transfers.value.push(rec)
+    pushTransfer(transfers.value, rec)
     try {
       if (pane === 'local') await DeleteLocal(full)
-      else await SftpRemoveRecursive(host.value, '', full)
+      else await SftpRemoveRecursive(h, '', full)
       rec.status = '完成'
       removed.push(n) // 本项本批确实删成功 ⇒ 移出选中集
     } catch (e) {
@@ -934,34 +1035,40 @@ async function removeSelected(pane) {
       // 混合面板（§8.4 第 6 项）：本地分支保留裸 err(e)，远程分支才归口复核
       // —— 本地 IO 失败不是链路信号，混进去会白跑一次探活/重连。
       if (pane === 'local') err(e)
-      else await remoteOpFailed(e)
+      else await remoteOpFailed(e, h)
     }
     rec.elapsed = Math.floor((Date.now() - rec.startedAt) / 1000)
   }
-  await (pane === 'local' ? loadLocal() : loadRemote())
+  if (pane === 'local') await loadLocal()
+  else if (host.value === h) await loadRemote()
   // 只把成功删掉的项移出选中集合：失败项还留在原地，保持选中便于重试（spec §6.4）。
   // removed 已在删除循环里按本批真实结果收集（V4），不再按名字扫全队列。
-  sel.remove(s, removed)
+  if (pane === 'local' || host.value === h) sel.remove(s, removed)
 }
 
 // rename / mkdir 仍是单项手势，保持原有实现（由 doAction 与面板动作表调用）。
 async function renameItem(pane, it) {
   if (!it || it.name === '..') { closeMenu(); return }
+  // 发起时快照：prompt await 期间可能切主机/切目录，目标路径与主机都固定为发起时那组。
+  const h = host.value
+  const base = pane === 'local' ? (localPath.value || '/') : remotePath.value
   const newName = await openPrompt('重命名', '新名称：', it.name)
   if (!newName || newName === it.name) { closeMenu(); return }
+  const invalid = validateEntryName(newName)
+  if (invalid) { await err('重命名失败：' + invalid); closeMenu(); return }
   try {
     if (pane === 'local') {
-      await renameLocal(localJoin(localPath.value, it.name), localJoin(localPath.value, newName))
+      await renameLocal(localJoin(base, it.name), localJoin(base, newName))
       await loadLocal()
     } else {
-      await SftpRename(host.value, '', posixJoin(remotePath.value, it.name), posixJoin(remotePath.value, newName))
-      await loadRemote()
+      await SftpRename(h, '', posixJoin(base, it.name), posixJoin(base, newName))
+      if (host.value === h) await loadRemote()
     }
   } catch (e) {
     // 混合面板（§8.4 第 7 项）：本地重命名失败是本地面板的 IO 问题，不归口；
     // 远程 SftpRename 失败才是链路信号。
     if (pane === 'local') err(e)
-    else await remoteOpFailed(e)
+    else await remoteOpFailed(e, h)
   }
   closeMenu()
 }
@@ -972,20 +1079,24 @@ async function renameLocal(oldPath, newPath) {
 }
 
 async function mkdirIn(pane) {
+  const h = host.value
+  const base = pane === 'local' ? (localPath.value || '/') : remotePath.value
   const name = await openPrompt('新建文件夹', '新建文件夹名称：', '')
   if (!name) return
+  const invalid = validateEntryName(name)
+  if (invalid) { await err('新建文件夹失败：' + invalid); return }
   try {
     if (pane === 'local') {
-      await MkdirLocal(localJoin(localPath.value, name))
+      await MkdirLocal(localJoin(base, name))
       await loadLocal()
     } else {
-      await SftpMkdir(host.value, '', posixJoin(remotePath.value, name))
-      await loadRemote()
+      await SftpMkdir(h, '', posixJoin(base, name))
+      if (host.value === h) await loadRemote()
     }
   } catch (e) {
     // 混合面板（§8.4 第 8 项）：同上，只有远程分支归口。
     if (pane === 'local') err(e)
-    else await remoteOpFailed(e)
+    else await remoteOpFailed(e, h)
   }
 }
 
@@ -993,6 +1104,9 @@ async function mkdirIn(pane) {
 // （doAction('upload')），面板动作「上传文件…」只负责弹 PickLocalFile 后上传单个文件。
 async function uploadPicked() {
   let t = null
+  // 发起时快照主机与目标目录：PickLocalFile await 期间切主机也不把文件传到新主机。
+  const h = host.value
+  const base = remotePath.value
   try {
     const local = await PickLocalFile()
     if (!local) return
@@ -1000,15 +1114,15 @@ async function uploadPicked() {
     // 单文件手势同样要有 id（绑定首参是 id）：复用 dispatchTransfer，才能同时拿到
     // 进度订阅、取消返回值的终态判定与失败后的重试/续传/清理锚点。
     // V7：入队即记下发起上传的主机 —— partPath 属于这台主机，切主机后清理仍须删它（cleanItem 用 rec.host）。
-    t = { id: transferID(nextTransferSeq(), 0), direction: 'upload', name, src: local, dst: posixJoin(remotePath.value, name), size: 0, status: '处理中', startedAt: Date.now(), partPath: '', resume: false, isDir: false, host: host.value }
+    t = { id: transferID(nextTransferSeq(), 0), direction: 'upload', name, src: local, dst: posixJoin(base, name), size: 0, status: '处理中', startedAt: Date.now(), partPath: '', resume: false, isDir: false, host: h }
     try { t.size = await StatLocal(local) } catch (e) { t.size = 0 }
-    transfers.value.push(t)
+    pushTransfer(transfers.value, t)
     await dispatchTransfer(t)
-    await loadRemote()
+    if (host.value === h) await loadRemote()
   } catch (e) {
     // §8.4 第 9 项：uploadPicked 整条链路都是远程操作（PickLocalFile 失败也由这里兜底），
     // 归口复核保证"面板仍显示已连接但上传一直报错"能被自愈。
-    await remoteOpFailed(e)
+    await remoteOpFailed(e, h)
     if (t) {
       // 外层兜底：不得自己写终态（e-weak 结构性 pin），仍走共享终态落点。
       // t 有 id、正常已经过 dispatchTransfer/applyOutcome；这里只覆盖 dispatchTransfer
@@ -1073,6 +1187,9 @@ function legacyAction(name, pane, it) {
 }
 
 function onKeydown(ev) {
+  // 模态框打开期间（AppDialog/ConflictDialog/SearchOverlay）底层文件键盘动作全部隔离：
+  // 即使焦点意外留在列表上，Delete/Ctrl+A 也不得触发新的确认框覆盖 dialogResolve。
+  if (dialog.value.visible || conflict.visible || search.visible) return
   const action = actionFor(ev)
   if (!action) return
   const s = selectionFor(focusedPane.value)
@@ -1118,11 +1235,15 @@ async function onMoveDrop(pane, { item, event }) {
   const payload = payloadFromDragEvent(event)
   if (!payload || payload.pane !== pane || !payload.names.length) return
   if (!item.isDir) { err('只能放到目录上'); return }
+  // 发起时快照主机与源目录；本地路径一律走 localpath.join，Windows 上不再硬拼 '/'。
+  const h = host.value
   const base = pane === 'local' ? (localPath.value || '/') : remotePath.value
-  const targetDir = base.replace(/\/+$/, '') + '/' + item.name
+  const joinFn = pane === 'local' ? localJoin : posixJoin
+  const targetDir = joinFn(base, item.name)
+  const sourceIsDir = (itemsFor(pane) || []).reduce((m, it) => (m[it.name] = it.isDir, m), {})
   // 非法落点（自嵌套 / 拖到目录自己那一行）必须在发请求前拒绝
   for (const n of payload.names) {
-    const guard = canDropInto({ sourcePane: pane, targetPane: pane, item: { name: n, isDir: true }, sourceDir: base, targetDir: targetDir + '/' + n, connected: connected.value })
+    const guard = canDropInto({ sourcePane: pane, targetPane: pane, item: { name: n, isDir: true }, sourceDir: base, targetDir: joinFn(targetDir, n), connected: connected.value })
     if (!guard.ok) { err(guard.reason); return }
   }
   // 目标子目录内容未加载 → 先按需加载一次再判重（spec 决策 25）；Windows 上
@@ -1136,16 +1257,21 @@ async function onMoveDrop(pane, { item, event }) {
   try {
     const targetItems = pane === 'local'
       ? await ListLocal(targetDir)
-      : await SftpList(host.value, '', targetDir)
+      : await SftpList(h, '', targetDir)
+    if (pane === 'remote' && host.value !== h) return // 加载目标目录期间切主机：作废本次移动
     const existing = (targetItems || []).map((it) => it.name)
-    const prefix = base.replace(/\/+$/, '')
-    const planned = payload.names.map((n) => ({ name: n, src: prefix + '/' + n, dst: targetDir + '/' + n }))
+    const targetIsDir = (targetItems || []).reduce((m, it) => (m[it.name] = it.isDir, m), {})
+    const planned = payload.names.map((n) => ({ name: n, src: joinFn(base, n), dst: joinFn(targetDir, n), isDir: !!sourceIsDir[n] }))
     const cls = classify(planned, existing)
     run = cls.clean
     skipped = cls.conflicts
     if (cls.conflicts.length) {
-      const policy = await askConflict({ conflicts: cls.conflicts, total: planned.length, target: targetDir, hiddenSelected: 0 }, 0)
+      // 决策 C：冲突中任一方为目录时禁用「覆盖全部」（只允许跳过/另存副本）；
+      // 纯文件冲突保留覆盖。后端也会拒绝目录覆盖，这里先在 UI 层拦掉并说明原因。
+      const hasDirConflict = cls.conflicts.some((t) => t.isDir || !!targetIsDir[t.name])
+      const policy = await askConflict({ conflicts: cls.conflicts, total: planned.length, target: targetDir, hiddenSelected: 0, allowOverwrite: !hasDirConflict }, 0)
       if (policy === null) return
+      if (pane === 'remote' && host.value !== h) return // 冲突确认期间切主机：作废
       const applied = applyPolicy(cls.conflicts, policy, existing)
       run = cls.clean.concat(applied.run)
       skipped = applied.skipped
@@ -1153,33 +1279,35 @@ async function onMoveDrop(pane, { item, event }) {
   } catch (e) {
     // 混合面板：本地分支保留裸 err(e)，远程分支归口复核（本地 IO 失败不是链路信号）
     if (pane === 'local') err(e)
-    else await remoteOpFailed(e)
+    else await remoteOpFailed(e, h)
     return
   }
   for (const t of skipped) {
-    transfers.value.push({ direction: 'move', name: t.name, src: t.src, dst: t.dst, size: 0, status: '跳过', elapsed: 0 })
+    pushTransfer(transfers.value, { direction: 'move', name: t.name, src: t.src, dst: t.dst, size: 0, status: '跳过', elapsed: 0 })
   }
   const done = []
   for (const t of run) {
+    if (pane === 'remote' && host.value !== h) break // 批量移动中切主机：中止剩余项
     const rec = { direction: 'move', name: t.name, src: t.src, dst: t.dst, size: 0, status: '处理中', startedAt: Date.now() }
-    transfers.value.push(rec)
+    pushTransfer(transfers.value, rec)
     try {
       if (pane === 'local') await RenameLocal(t.src, t.dst)
-      else await SftpMove(host.value, '', t.src, t.dst)
+      else await SftpMove(h, '', t.src, t.dst)
       rec.status = '完成'
-      done.push(t.name)
+      done.push(t.sourceName || t.name)
     } catch (e) {
       rec.status = '失败'
       rec.reason = String((e && e.message) || e)
       // §8.4 第 11 项：移动循环的失败同样按面板分派（本地 = 本地面板 IO，远程 = 链路信号）
       if (pane === 'local') err(e)
-      else await remoteOpFailed(e)
+      else await remoteOpFailed(e, h)
     }
     rec.elapsed = Math.floor((Date.now() - rec.startedAt) / 1000)
   }
-  await (pane === 'local' ? loadLocal() : loadRemote())
+  if (pane === 'local') await loadLocal()
+  else if (host.value === h) await loadRemote()
   // spec §6.4：失败/跳过的项还留在原处，必须保持选中便于重试——只移除确实完成的项。
-  sel.remove(pane === 'local' ? localSelection : remoteSelection, done)
+  if (pane === 'local' || host.value === h) sel.remove(pane === 'local' ? localSelection : remoteSelection, done)
 }
 
 // 系统拖入的落点回退记录：{pane, ts}，由 dragover（主要）与 drop 持续刷新。
@@ -1219,6 +1347,10 @@ function onFilesDropped(payload) {
 }
 
 async function handleSystemDrop(pane, paths) {
+  // 发起时快照：StatPaths await 期间切主机/切目录不得改变本次落点。
+  const h = host.value
+  const remoteTarget = remotePath.value
+  const localBase = localPath.value || '/'
   const infos = await StatPaths(paths)
   // PathInfo.Err 带 omitempty：成功项的 JSON 里**没有** err 键，因此只能用 if (i.err) 判失败。
   for (const i of infos) if (i.err) err(i.path + '：' + i.err)
@@ -1226,10 +1358,11 @@ async function handleSystemDrop(pane, paths) {
   if (!ok.length) return
   if (pane === 'remote') {
     if (!connected.value) { err('远程未连接，无法上传'); return }
-    await runBatch({ direction: 'upload', names: ok.map((i) => i.name), sourceDir: '', targetDir: remotePath.value, sourceItems: visibleLocalItems.value, systemPaths: ok })
+    if (host.value !== h) { err('已切换主机，取消上传'); return }
+    await runBatch({ direction: 'upload', names: ok.map((i) => i.name), sourceDir: '', targetDir: remoteTarget, sourceItems: visibleLocalItems.value, systemPaths: ok })
     return
   }
-  const base = localPath.value || '/'
+  const base = localBase
   const existing = (visibleLocalItems.value || []).map((it) => it.name)
   const conflicts = ok.filter((i) => existing.includes(i.name))
   let policy = 'skip'
@@ -1241,17 +1374,17 @@ async function handleSystemDrop(pane, paths) {
   for (const i of ok) {
     const hasConflict = existing.includes(i.name)
     if (hasConflict && policy === 'skip') {
-      transfers.value.push({ direction: 'copy', name: i.name, src: i.path, dst: localJoin(base, i.name), size: i.size, status: '跳过', elapsed: 0 })
+      pushTransfer(transfers.value, { direction: 'copy', name: i.name, src: i.path, dst: localJoin(base, i.name), size: i.size, status: '跳过', elapsed: 0 })
       continue
     }
     let name = i.name
     if (hasConflict && policy === 'rename') {
-      name = copyName(i.name, existing)
+      name = copyName(i.name, existing, !!i.isDir)
       existing.push(name) // 累积已占用的名字，否则两个同名源会算出同一个新名
     }
     const dst = localJoin(base, name)
     const rec = { direction: 'copy', name, src: i.path, dst, size: i.size, status: '处理中', startedAt: Date.now() }
-    transfers.value.push(rec)
+    pushTransfer(transfers.value, rec)
     try { await CopyLocal(i.path, dst); rec.status = '完成' } catch (e) { rec.status = '失败'; rec.reason = String((e && e.message) || e); err(e) }
     rec.elapsed = Math.floor((Date.now() - rec.startedAt) / 1000)
   }
@@ -1302,6 +1435,7 @@ function stopClock() {
 async function syncConnection() {
   const h = host.value
   if (!h) return
+  const epoch = connEpoch
   if (connected.value) {
     // 已连接：真探活复核（spec §8.3）。**不重置路径、不重载列表** —— 每次切标签跳目录
     // 是不可接受的。probing 复用同一个去重标志：探针在飞时不并发第二次探活。
@@ -1309,21 +1443,23 @@ async function syncConnection() {
     probing = true
     try {
       // === 'lost' 是硬要求（审核 F1）：三态字符串配 !(await ...) 恒 false ⇒ 自愈永不触发。
-      if ((await probeTimed(h)) === 'lost') await recoverConnection(h)
+      const state = await probeTimed(h)
+      if (host.value !== h || epoch !== connEpoch) return
+      if (state === 'lost') await recoverConnection(h)
     } catch { /* 探针本身失败不改变现状（未知不是失效） */ }
     finally { probing = false }
     return
   }
   try {
     const ok = await SftpConnected(h)
-    if (host.value !== h || connected.value) return // await 期间状态已变
+    if (host.value !== h || epoch !== connEpoch || connected.value) return // await 期间状态已变
     if (!ok) { connected.value = false; return }
     // §6.4 B5：与 connect() 共用同一落点决策（不再无条件 SftpHome）。
     // 否则「切主机再切回」（后端粘性 Connected 仍为 true，走这里恢复）会落到 home，
     // 与「回到该主机最后路径」直接矛盾。
     let home = '/'
     try { home = await SftpHome(h) } catch { home = '/' }
-    if (host.value !== h) return
+    if (host.value !== h || epoch !== connEpoch) return
     const target = resolveRemoteTarget({
       pendingPath: pendingPath.value,
       pendingHome: pendingHome.value,
@@ -1337,25 +1473,28 @@ async function syncConnection() {
     // §6.5：只有"来自记忆"才回落 home（判定与 connect 逐字同构）
     if (target.fromMemory && target.path !== home) {
       try {
-        await fetchRemote(target.path)
+        await fetchRemote(target.path, h)
       } catch (e) {
+        if (host.value !== h || epoch !== connEpoch) return
         // 第二发（回落 home）单独兜错：这里是 syncConnection 的外层静默 catch（状态查询语义）
         // 之外的用户可见失败，落进外层就**零日志**（§6.5 明写要记日志），还会跳过 loadRemote()
         // 而把 remotePath 改成 home、items 仍是上一个主机的旧值。
         try {
-          await fetchRemote(home)
+          await fetchRemote(home, h)
         } catch (e2) {
           // 回落本身也失败（§6.5：不做二次回落）：1) 必须记原文（不许落进外层静默 catch）；
           // 2) connected/loading 与 connect 的失败路径同语义（不谎报已连接，也不再跑 loadRemote）；
           // 3) 不提交 home —— 列不出来的目录不该成为 remotePath（保持与 items 同源）。
           err(e2)
-          if (host.value === h) connected.value = false
+          if (host.value === h && epoch === connEpoch) connected.value = false
           return
         }
+        if (host.value !== h || epoch !== connEpoch) return
         remotePath.value = home
         warn('上次的远程目录 ' + target.path + ' 已不可用，已回到 ' + home)
       }
     }
+    if (host.value !== h || epoch !== connEpoch) return
     await loadRemote()
   } catch { /* 状态查询失败时保持现状 */ }
 }
@@ -1478,7 +1617,7 @@ onUnmounted(() => {
       @cancel="cancelTransfer" @retry="retryItem" @resume="resumeItem" @clean="cleanItem" />
     <div class="splitter" data-role="log-splitter" role="separator" aria-orientation="horizontal"
       tabindex="0" title="拖动调整日志高度" @mousedown="onSplitterDown" @keydown="onSplitterKey"></div>
-    <div class="logpane ui-panel" :style="{ height: logHeight + 'px' }"><LogPanel :source-types="['sftp', 'system']" /></div>
+    <div class="logpane ui-panel" :style="{ height: logHeight + 'px' }"><LogPanel :source-types="['sftp', 'system']" scope="sftp" /></div>
 
     <!-- 菜单矩阵（spec §5.3）：只以 menuHasItem 一个判据切"空白/面板级"与"文件行"两支；
          每项的置灰统一写 `remoteDep && !connected` —— remoteDep 是 remoteDepFor(name) 经
@@ -1533,7 +1672,9 @@ onUnmounted(() => {
 
     <ConflictDialog :visible="conflict.visible" :target="conflict.plan && conflict.plan.target"
       :total="conflict.plan && conflict.plan.total" :conflicts="conflict.plan ? conflict.plan.conflicts.map((c) => c.name) : []"
-      :hidden-selected="conflict.hiddenSelected" @confirm="onConflictConfirm" @cancel="onConflictCancel" />
+      :hidden-selected="conflict.hiddenSelected"
+      :allow-overwrite="conflict.plan ? conflict.plan.allowOverwrite !== false : true"
+      @confirm="onConflictConfirm" @cancel="onConflictCancel" />
 
     <!-- 只挂一个实例，用 :scope 切换面板（组件内用全局 querySelector 聚焦，两个实例会打架） -->
     <!-- @failed：深搜是远程操作，失败必须进连接失效复核的同一个归口（spec §8.4 第 13 项） -->

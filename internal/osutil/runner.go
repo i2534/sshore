@@ -1,7 +1,6 @@
 package osutil
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -9,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 type Outcome struct {
@@ -104,6 +104,87 @@ func NewStreamer() Streamer { return realSpawner{} }
 
 type realSpawner struct{}
 
+// streamWaitDelay 是子进程退出后等待 I/O 管道关闭的上界（M7）。
+// 直接子进程退出但后代进程（ProxyCommand、后台子命令等）仍持有 stderr/stdout 写端时，
+// 没有这个上界，cmd.Wait() 会永久阻塞，forward.Stop/OnShutdown 后的 Wait 永不返回。
+// 置非零 WaitDelay 后，os/exec 在子进程退出满该时长仍未读到 EOF 时关闭父端读端并
+// 返回 ErrWaitDelay，从而解除等待（与 PipedProcess.Close 关父端读端的效果一致，
+// 但这里覆盖了"调用方不显式 Close 只 Wait"的路径）。
+const streamWaitDelay = time.Second
+
+// maxStreamLineBytes 与旧 scanLines 的 Scanner 上限一致（1MB），防止无换行巨量输出
+// 把内存撑爆。
+const maxStreamLineBytes = 1024 * 1024
+
+// lineSink 把写来的字节流切成行并回调（替代显式 StderrPipe + scanLines 方案）。
+// 走 cmd.Stdout/cmd.Stderr = io.Writer 让 os/exec 自己创建管道与拷贝 goroutine，
+// 这样 WaitDelay 的"子进程退出后管道未关"分支才会生效（显式 Pipe 没有拷贝 goroutine，
+// WaitDelay 不会等待/关闭它们）。语义与原 scanLines 对齐：按 '\n' 切行、TrimSpace、
+// 丢弃空行；进程结束时 Flush 残余无换行尾行（bufio.Scanner 也会产出最后一个 token）。
+type lineSink struct {
+	cb       func(string)
+	mu       sync.Mutex
+	buf      []byte
+	dropping bool
+}
+
+func (s *lineSink) Write(p []byte) (int, error) {
+	n := len(p)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(p) > 0 {
+		if s.dropping {
+			i := bytes.IndexByte(p, '\n')
+			if i < 0 {
+				break
+			}
+			p = p[i+1:]
+			s.dropping = false
+			continue
+		}
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			s.buf = append(s.buf, p...)
+			if len(s.buf) > maxStreamLineBytes {
+				s.buf = s.buf[:0]
+				s.dropping = true
+			}
+			break
+		}
+		s.buf = append(s.buf, p[:i]...)
+		p = p[i+1:]
+		if len(s.buf) > maxStreamLineBytes {
+			s.buf = s.buf[:0]
+			continue
+		}
+		line := strings.TrimSpace(string(s.buf))
+		s.buf = s.buf[:0]
+		if line != "" && s.cb != nil {
+			s.cb(line)
+		}
+	}
+	return n, nil
+}
+
+// Flush 在 cmd.Wait 返回（拷贝 goroutine 已全部结束）后输出最后一个无换行尾行。
+func (s *lineSink) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dropping {
+		s.dropping = false
+		s.buf = s.buf[:0]
+		return
+	}
+	if len(s.buf) == 0 {
+		return
+	}
+	line := strings.TrimSpace(string(s.buf))
+	s.buf = s.buf[:0]
+	if line != "" && s.cb != nil {
+		s.cb(line)
+	}
+}
+
 // Start 保持既有签名与语义（仅 stderr 回调），内部委托给 StartStream。
 func (realSpawner) Start(name string, args []string, onLine func(string)) (*Process, error) {
 	var h StreamHandlers
@@ -116,72 +197,53 @@ func (realSpawner) Start(name string, args []string, onLine func(string)) (*Proc
 func (realSpawner) StartStream(name string, args []string, h StreamHandlers) (*Process, error) {
 	cmd := exec.Command(resolveExecName(name), args...)
 	procAttrHideConsole(cmd)
+	cmd.WaitDelay = streamWaitDelay
 	p := &Process{cmd: cmd, done: make(chan Outcome, 1)}
 
-	// 先取管道、再 Start：Start 失败时显式关闭管道，不泄漏 fd 与扫描 goroutine。
-	var stdout, stderr io.ReadCloser
-	if h.OnStderr != nil {
-		var err error
-		if stderr, err = cmd.StderrPipe(); err != nil {
-			return nil, err
-		}
-	}
+	// nil 回调表示不接该管道：绝不把管道交给没人消费的 writer，也不把子进程接到
+	// 会写满阻塞的管道上（与旧实现一致）。非 nil 回调交给 lineSink，由 os/exec
+	// 负责管道与拷贝 goroutine。
+	var outSink, errSink *lineSink
 	if h.OnStdout != nil {
-		var err error
-		if stdout, err = cmd.StdoutPipe(); err != nil {
-			if stderr != nil {
-				_ = stderr.Close()
-			}
-			return nil, err
-		}
+		outSink = &lineSink{cb: h.OnStdout}
+		cmd.Stdout = outSink
+	}
+	if h.OnStderr != nil {
+		errSink = &lineSink{cb: h.OnStderr}
+		cmd.Stderr = errSink
 	}
 	if err := cmd.Start(); err != nil {
-		if stdout != nil {
-			_ = stdout.Close()
-		}
-		if stderr != nil {
-			_ = stderr.Close()
-		}
 		return nil, err // 修复：不再返回 done channel 永不关闭的半成品 Process
 	}
 
-	var streams sync.WaitGroup
-	if stderr != nil {
-		streams.Add(1)
-		go func() {
-			defer streams.Done()
-			scanLines(stderr, h.OnStderr)
-		}()
-	}
-	if stdout != nil {
-		streams.Add(1)
-		go func() {
-			defer streams.Done()
-			scanLines(stdout, h.OnStdout)
-		}()
-	}
 	go func() {
-		// 先等各流扫描到 EOF 再回收进程：cmd.Wait() 会关闭父端管道，若先 Wait
-		// 既可能截断尚未读完的缓冲，又会让回调与 Wait() 返回后的读取发生数据竞争。
-		streams.Wait()
+		// cmd.Wait 会等待 os/exec 的拷贝 goroutine 排空管道；若后代持有写端，
+		// WaitDelay 到点后关闭父端读端解除阻塞。返回后再 Flush 残余行，保证回调
+		// 不与 Wait() 返回后的读取并发。
 		err := cmd.Wait()
-		p.done <- Outcome{ExitCode: execResult(err)}
+		if outSink != nil {
+			outSink.Flush()
+		}
+		if errSink != nil {
+			errSink.Flush()
+		}
+		if err == nil {
+			p.done <- Outcome{ExitCode: 0}
+			close(p.done)
+			return
+		}
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			p.done <- Outcome{ExitCode: ee.ExitCode()}
+		} else if cmd.ProcessState != nil {
+			// 例如 WaitDelay 到期（子进程已退出但管道被后代持有）：尽量保留真实退出码。
+			p.done <- Outcome{ExitCode: cmd.ProcessState.ExitCode()}
+		} else {
+			p.done <- Outcome{ExitCode: -1}
+		}
 		close(p.done)
 	}()
 	return p, nil
-}
-
-// scanLines 逐行读取并回调；行首尾空白裁掉（含 pty 产出的 CR），空行丢弃。
-// 缓冲区放大到 1MB：inotifywait 的事件行可能含很长的绝对路径。
-func scanLines(rc io.ReadCloser, fn func(string)) {
-	defer rc.Close()
-	sc := bufio.NewScanner(rc)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		if line := strings.TrimSpace(sc.Text()); line != "" {
-			fn(line)
-		}
-	}
 }
 
 // Signal sends a graceful interrupt (SIGINT/CTRL_BREAK); returns error if not running.

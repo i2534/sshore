@@ -76,3 +76,14 @@ export function joinRel(base, rel) {
   if (!parts.length) return normalize(base)
   return join(base, parts.join(sepOf(base)))
 }
+
+// 单段条目名校验（重命名 / 新建文件夹）：只允许落在当前目录内的一个名字，
+// 拒绝空名、当前/上级目录（. / ..）以及任何路径分隔符（/ 或 \）。
+// 返回空串表示合法；非空串是给用户看的原因。
+export function validateEntryName(name) {
+  if (typeof name !== 'string' || name.trim() === '') return '名称不能为空'
+  if (name === '.' || name === '..') return '名称不能是 . 或 ..'
+  if (/[\\/]/.test(name)) return '名称不能包含路径分隔符 / 或 \\'
+  if (name.includes('\0')) return '名称不能包含空字符'
+  return ''
+}

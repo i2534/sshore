@@ -68,9 +68,11 @@ describe('SFTP 连接失效自愈：探活三态 / 幂等重连 / 13 个落点�
     const vf = fnBody('verifyRemote')
     // 早退防"连接本身刚失败"时再打一轮无意义探活+重连（自审修正 7）
     expect(vf).toMatch(/!connected\.value/)
-    expect(vf).toMatch(/if \(!h \|\| !connected\.value \|\| probing\) return/)
+    expect(vf).toMatch(/if \(!h \|\| host\.value !== h \|\| !connected\.value \|\| probing\) return/)
     // 硬要求：三态是字符串，写成 !(await probeTimed(...)) 会恒 false ⇒ 自愈永不触发
-    expect(vf).toMatch(/if \(\(await probeTimed\((?:h|host\.value)\)\) === 'lost'\) await recoverConnection\((?:h|host\.value)\)/)
+    expect(vf).toMatch(/await probeTimed\((?:h|host\.value)\)/)
+    expect(vf).toMatch(/if \(host\.value !== h\) return/)
+    expect(vf).toMatch(/state === 'lost'[\s\S]{0,80}recoverConnection\((?:h|host\.value)\)/)
     expect(vf).not.toMatch(/!\s*\(await probeTimed/)
     expect(vf).toMatch(/finally\s*\{[^}]*probing = false/)
   })
@@ -100,11 +102,12 @@ describe('SFTP 连接失效自愈：探活三态 / 幂等重连 / 13 个落点�
 
   it('recoverConnection：成功/失败判据是 connected.value，切主机时静默早退不记「重连失败」', () => {
     const fn = fnBody('recoverConnection')
-    expect(fn).toMatch(/if \(host\.value !== h\) return/)
+    expect(fn).toMatch(/if \(host\.value !== h(?: \|\| epoch !== connEpoch)?\) return/)
     expect(fn).toMatch(/connected\.value/)
-    const iSwitch = fn.indexOf('if (host.value !== h) return')
+    const iSwitch = fn.indexOf('if (host.value !== h')
     const iFail = fn.indexOf('重连失败：')
-    expect(iFail).toBeGreaterThan(iSwitch) // 早退在失败日志之前 ⇒ 切主机不产生误导日志
+    expect(iSwitch).toBeGreaterThan(-1)
+    expect(iSwitch).toBeLessThan(iFail)
   })
 
   it('三条自愈文案逐字（§10）', () => {
@@ -115,10 +118,10 @@ describe('SFTP 连接失效自愈：探活三态 / 幂等重连 / 13 个落点�
   })
 
   it('remoteOpFailed：先记原始报错原文（不丢 e）再复核；永不 reject（浮动调用的唯一保护）', () => {
-    expect(src).toMatch(/async function remoteOpFailed\(e\)/)
+    expect(src).toMatch(/async function remoteOpFailed\(e(?:,\s*h(?:\s*=\s*[^)]*)?)?\)/)
     const fn = fnBody('remoteOpFailed')
     const iErr = fn.indexOf('err(e)')
-    const iVerify = fn.indexOf('verifyRemote()')
+    const iVerify = fn.indexOf('verifyRemote(')
     expect(iErr).toBeGreaterThan(-1)
     expect(iVerify).toBeGreaterThan(iErr) // err(e) 必须在前面：原文优先，不能被复核吞掉
     expect(fn).toMatch(/catch/)
@@ -183,7 +186,7 @@ describe('SFTP 连接失效自愈：探活三态 / 幂等重连 / 13 个落点�
 
   it('第 13 个落点：SearchOverlay emits 增加 failed，catch 里 emit("failed", e) + 模板接 @failed', () => {
     expect(overlay).toMatch(/defineEmits\(\[[^\]]*'failed'[^\]]*\]\)/)
-    const run = overlay.slice(overlay.indexOf('async function run()'), overlay.indexOf('function cancel()'))
+    const run = overlay.slice(overlay.indexOf('async function run('), overlay.indexOf('function cancel()'))
     expect(run.length).toBeGreaterThan(0)
     expect(run).toMatch(/emit\('failed',\s*e\)/)
     expect(run).toMatch(/catch \(e\) \{[\s\S]*?emit\('failed'/)
@@ -204,10 +207,10 @@ describe('SFTP 连接失效自愈：探活三态 / 幂等重连 / 13 个落点�
 
   it('dispatchTransfer：成功路径回同步 connected=true，且带 host 守卫（审核 F21）', () => {
     const fn = fnBody('dispatchTransfer')
-    expect(fn).toMatch(/const h = host\.value/)
+    expect(fn).toMatch(/const h = rec\.host \|\| host\.value/)
     expect(fn).toMatch(/host\.value === h && !connected\.value\) connected\.value = true/)
     // 快照必须在 await 之前，守卫在成功路径上
-    expect(fn.indexOf('const h = host.value')).toBeLessThan(fn.indexOf('await (rec.isDir'))
+    expect(fn.indexOf('const h = rec.host || host.value')).toBeLessThan(fn.indexOf('await (rec.isDir'))
     // 只回写 true，绝不在这里回写 false（失败路径的状态由 verifyRemote 决定）
     expect(fn).not.toMatch(/connected\.value = false/)
   })

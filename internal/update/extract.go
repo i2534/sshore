@@ -27,7 +27,8 @@ func binaryNames(goos string) []string {
 
 // ExtractBinary 从 tar.gz / zip 中取出唯一的目标二进制写到 dest，并置 0755。
 // 原子性：先写 dest 同目录的独占临时文件，全部校验通过后才 rename 到 dest；
-// 任何错误路径都会删掉临时文件与 dest，绝不把半成品留在磁盘上（也不写穿预置在 dest 的符号链接）。
+// 任何错误路径只删掉本次临时文件：绝不留下半成品，也不删掉/写穿已存在的 dest
+// （重试解包失败必须保留旧的可用 pending，M8）。
 // 安全约束：只接受常规文件条目、拒绝含 .. 或绝对路径的条目、拒绝「目标二进制名」的链接条目、
 // 跳过无关链接条目、拒绝多份匹配、拒绝超限条目。
 //
@@ -165,12 +166,12 @@ func extractTarGz(archive, goos, dest string) (err error) {
 	if err != nil {
 		return err
 	}
-	// 任何非 nil 返回都清掉临时文件与 dest，保证 dest 要么是完整产物、要么不存在。
+	// 任何非 nil 返回只清理本次临时文件：绝不删掉已存在的 dest（重试失败要保留
+	// 旧的 pending）；成功路径由 commit 的 rename 原子替换 dest。
 	defer func() {
 		if err != nil {
 			_ = out.Close()
 			_ = os.Remove(out.Name())
-			_ = os.Remove(dest)
 		}
 	}()
 
@@ -228,7 +229,6 @@ func extractZip(archive, goos, dest string) (err error) {
 		if err != nil {
 			_ = out.Close()
 			_ = os.Remove(out.Name())
-			_ = os.Remove(dest)
 		}
 	}()
 

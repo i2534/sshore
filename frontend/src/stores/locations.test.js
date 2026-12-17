@@ -30,7 +30,7 @@ vi.mock('../../wailsjs/go/main/App', () => ({
 }))
 
 import {
-  AddLocalRecent, AddRemoteRecent, ListPresets, GetSftpUI, SaveSftpUI,
+  AddBookmark, AddLocalRecent, AddRemoteRecent, ListPresets, GetSftpUI, SaveSftpUI,
 } from '../../wailsjs/go/main/App'
 import { useLocationsStore } from './locations'
 import { useSftpUIStore } from './sftpui'
@@ -71,6 +71,30 @@ describe('locations store', () => {
     await s.load()
     await s.addBookmark({ name: 'x', scope: 'local', host: '', path: '/tmp' })
     expect(s.bookmarks.some((b) => b.path === '/tmp')).toBe(true)
+  })
+
+  it('addBookmark 双去重：内存已有或并发重复都不追加重复项、多余 IPC 短路', async () => {
+    const s = useLocationsStore()
+    await s.load()
+    AddBookmark.mockClear()
+    const b = { name: 'x', scope: 'local', host: '', path: '/tmp' }
+    // 已存在同 scope/host/path：直接短路，不调 IPC
+    await s.addBookmark({ name: '日志', scope: 'remote', host: 'prod', path: '/var/log' })
+    expect(AddBookmark).not.toHaveBeenCalled()
+    // 并发双击添加同一新书签：只发一次 IPC、内存只留一条
+    let release
+    AddBookmark.mockImplementationOnce(() => new Promise((resolve) => { release = resolve }))
+    const p1 = s.addBookmark(b)
+    await Promise.resolve()
+    // 第一次 IPC 尚未返回时再次添加：内存里还没有它 → 仍会发第二次 IPC，但返回后不得重复追加
+    const p2 = s.addBookmark(b)
+    release()
+    await Promise.all([p1, p2])
+    expect(s.bookmarks.filter((x) => x.path === '/tmp').length).toBe(1)
+    // 之后再次添加同一条直接短路
+    AddBookmark.mockClear()
+    await s.addBookmark(b)
+    expect(AddBookmark).not.toHaveBeenCalled()
   })
 
   it('重复记录同一最近位置时短路：不发 IPC、列表不变', async () => {

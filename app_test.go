@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	stdsync "sync"
+	syncatomic "sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"sshore/internal/preset"
 	"sshore/internal/sftp"
 	"sshore/internal/sync"
+	"sshore/internal/update"
 )
 
 // TestMain 把 os.UserConfigDir() 锚定到临时目录，作为「测试绝不可写用户真实配置」的
@@ -262,8 +264,8 @@ func TestSaveConfigPersistsTunnels(t *testing.T) {
 	}
 }
 
-// H2: 配置文件存在但解析失败时，loadOrBackupConfig 必须原样备份原文件，
-// 并返回可用的空配置 + 非 nil 错误（错误后续经事件展示给用户）。
+// H2/H5: 配置文件存在但解析失败时，loadOrBackupConfig 必须原样备份原文件，
+// 并返回只读降级状态（readOnly=true + 备份路径/成功标记 + 错误）；原文件保持不动。
 func TestLoadOrBackupConfigCorruptBacksUp(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sshore.toml")
@@ -272,9 +274,15 @@ func TestLoadOrBackupConfigCorruptBacksUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := NewApp()
-	cfg, err := a.loadOrBackupConfig(path)
-	if err == nil {
+	cfg, res := a.loadOrBackupConfig(path)
+	if res.Err == nil {
 		t.Fatal("expected error for corrupt config")
+	}
+	if !res.ReadOnly {
+		t.Fatal("解析失败必须进入只读降级")
+	}
+	if !res.BackupOK || res.BackupPath == "" {
+		t.Fatalf("备份应成功并带回路径: %+v", res)
 	}
 	if cfg == nil {
 		t.Fatal("must still return a usable config")
@@ -287,34 +295,33 @@ func TestLoadOrBackupConfigCorruptBacksUp(t *testing.T) {
 		t.Fatalf("original config file was modified: %v", rerr)
 	}
 	// 必须存在 <path>.bak-<ts> 且内容与原文件一致
-	entries, rerr := os.ReadDir(dir)
+	if !strings.HasPrefix(filepath.Base(res.BackupPath), "sshore.toml.bak-") {
+		t.Fatalf("备份文件名不符合 .bak- 约定: %q", res.BackupPath)
+	}
+	bakData, rerr := os.ReadFile(res.BackupPath)
 	if rerr != nil {
-		t.Fatal(rerr)
-	}
-	var bakData []byte
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "sshore.toml.bak-") {
-			bakData, rerr = os.ReadFile(filepath.Join(dir, e.Name()))
-			if rerr != nil {
-				t.Fatal(rerr)
-			}
-		}
-	}
-	if bakData == nil {
-		t.Fatal("no .bak file created")
+		t.Fatalf("读备份失败: %v", rerr)
 	}
 	if !bytes.Equal(bakData, garbage) {
 		t.Fatal("backup content differs from original")
 	}
+	if runtime.GOOS != "windows" {
+		if st, serr := os.Stat(res.BackupPath); serr == nil && st.Mode().Perm()&0077 != 0 {
+			t.Fatalf("备份权限必须是 0600 级别（不可组/其他可读写），got %o", st.Mode().Perm())
+		}
+	}
 }
 
-// H2: 文件不存在不算解析失败：返回默认配置、无错误、不产生备份。
+// H2/H5: 文件不存在不算解析失败：返回默认配置、非只读、无错误、不产生备份。
 func TestLoadOrBackupConfigMissingNoBackup(t *testing.T) {
 	dir := t.TempDir()
 	a := NewApp()
-	cfg, err := a.loadOrBackupConfig(filepath.Join(dir, "nope.toml"))
-	if err != nil {
-		t.Fatalf("missing file should not error: %v", err)
+	cfg, res := a.loadOrBackupConfig(filepath.Join(dir, "nope.toml"))
+	if res.Err != nil {
+		t.Fatalf("missing file should not error: %v", res.Err)
+	}
+	if res.ReadOnly {
+		t.Fatal("配置缺失不得进入只读降级（原行为保持可写）")
 	}
 	if cfg == nil || len(cfg.Tunnels) != 0 {
 		t.Fatalf("expected default empty config, got %+v", cfg)
@@ -725,7 +732,9 @@ func TestRecordRecentSFTPCapsAtTwenty(t *testing.T) {
 	a := appWithFakeSFTP(t, "")
 	for i := 0; i < 25; i++ {
 		host := "host" + string(rune('a'+i))
-		if err := a.SftpGet("t-"+host, host, "", "/r"+string(rune('0'+i)), "/local", false, ""); err != nil {
+		// 远端路径必须是普通路径：M4/BatchBackend 现在会拒绝含 glob 字符（? * [）的路径，
+		// 旧写法 i=15 会生成 "/r?" 而被（正确的）通配符守卫拒绝。
+		if err := a.SftpGet("t-"+host, host, "", fmt.Sprintf("/r%02d", i), "/local", false, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1996,7 +2005,33 @@ func TestEmitProgressWithoutContextIsNoop(t *testing.T) {
 // （能力本身的来源由 internal/sftp 的 TestFacadeAtomicCapableFollowsBackend 钉住。）
 func TestSftpOutputBindingsUsableUnderBatch(t *testing.T) {
 	// batch 的 Transfer* 是「真执行」：假 runner 对 sftp 批处理一律返回成功。
-	a := appWithFakeSFTP(t, "")
+	// 但 PutRecursive 在 M4 之后会额外用 ListMany 校验目标目录确实建出（防 -mkdir
+	// 失败被前缀抑制）。因此这里给假 runner 一点最小协议应答：遇到以 -ls -la 开头的
+	// 批处理时，按请求路径回显以 "sftp> " 开头的空块（空目录合法）；其余批处理返回成功。
+	t.Setenv("SSHORE_SFTP_TRANSPORT", "batch")
+	a := NewApp()
+	a.Init(func(forward.Event) {})
+	a.cfgPath = filepath.Join(t.TempDir(), "sshore.toml")
+	a.sftp = sftp.NewCtrl(func(name string, args ...string) (osutil.Outcome, error) {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] != "-b" {
+				continue
+			}
+			data, rerr := os.ReadFile(args[i+1])
+			if rerr != nil || !strings.Contains(string(data), "-ls -la ") {
+				break
+			}
+			var out strings.Builder
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "-ls ") {
+					out.WriteString("sftp> " + line + "\n")
+				}
+			}
+			return osutil.Outcome{Stdout: out.String(), ExitCode: 0}, nil
+		}
+		return osutil.Outcome{Stdout: "", ExitCode: 0}, nil
+	}, func(forward.Event) {})
 	// 递归上传现在**真实遍历本地源树**（逐文件 put 到最终路径；2026-10-10 起不再依赖
 	// `put -r`，见 internal/sftp.PutRecursive），所以源目录必须真实存在。
 	localDir := t.TempDir()
@@ -2150,5 +2185,1026 @@ func TestSftpProbeFalseBeforeInit(t *testing.T) {
 
 	if a.SftpProbe("h") {
 		t.Fatal("未就绪时 SftpProbe 必须返回 false（不得 panic）")
+	}
+}
+
+// ─── H5 / M1：配置只读降级、备份唯一性、保存串行化、后端字段保留 ────────────────
+
+// isolateConfigDir 把 os.UserConfigDir() 锚定到本用例独立的临时目录：startup 读写的
+// 默认配置/预设都落在该目录，不污染 TestMain 的共享目录，也不依赖 chmod。
+func isolateConfigDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	switch runtime.GOOS {
+	case "windows":
+		t.Setenv("APPDATA", dir)
+	case "darwin":
+		t.Setenv("HOME", dir)
+	default:
+		t.Setenv("XDG_CONFIG_HOME", dir)
+	}
+	return dir
+}
+
+func isolatedConfigPath(t *testing.T) (string, string) {
+	t.Helper()
+	dir := isolateConfigDir(t)
+	p, err := config.DefaultConfigPath()
+	if err != nil {
+		t.Fatalf("DefaultConfigPath: %v", err)
+	}
+	return dir, p
+}
+
+// 备份必须每次生成唯一文件（O_EXCL + 后缀），不能在同一秒内覆盖已有备份。
+func TestLoadOrBackupConfigCreatesUniqueBackups(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sshore.toml")
+	garbage := []byte("not = [valid")
+	if err := os.WriteFile(path, garbage, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp()
+	_, r1 := a.loadOrBackupConfig(path)
+	_, r2 := a.loadOrBackupConfig(path)
+	if !r1.BackupOK || !r2.BackupOK {
+		t.Fatalf("两次备份都应成功: %+v / %+v", r1, r2)
+	}
+	if r1.BackupPath == r2.BackupPath {
+		t.Fatalf("同一秒内的备份路径冲突（后一次覆盖了前一次）: %q", r1.BackupPath)
+	}
+	for _, bak := range []string{r1.BackupPath, r2.BackupPath} {
+		data, err := os.ReadFile(bak)
+		if err != nil {
+			t.Fatalf("读备份 %q: %v", bak, err)
+		}
+		if !bytes.Equal(data, garbage) {
+			t.Fatalf("备份 %q 内容不一致", bak)
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, garbage) {
+		t.Fatalf("原配置被改写: %v", err)
+	}
+}
+
+// H5 主用例：解析失败 + 备份成功 → 只读降级；不迁移落盘、不生成预设、任何保存路径
+// 都返回 ErrConfigReadOnly，OnShutdown 也不覆盖原文件。
+func TestStartupCorruptConfigReadOnlyNeverOverwrites(t *testing.T) {
+	injectStartupNoopCleanup(t)
+	dir, cfgPath := isolatedConfigPath(t)
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	garbage := []byte("[[[ corrupt config")
+	if err := os.WriteFile(cfgPath, garbage, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp()
+	a.startup(context.Background())
+	var shutdownOnce stdsync.Once
+	shutdown := func() { shutdownOnce.Do(a.OnShutdown) }
+	t.Cleanup(shutdown)
+
+	st := a.GetConfigStatus()
+	if !st.ReadOnly || !st.BackupOK || st.BackupPath == "" || st.Error == "" || st.ConfigPath != cfgPath {
+		t.Fatalf("只读降级状态不对: %+v", st)
+	}
+	if !strings.Contains(st.Error, "已备份") {
+		t.Fatalf("错误信息应提到已备份: %q", st.Error)
+	}
+	// JSON 字段契约（前端按此读取）。
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"read_only", "error", "config_path", "backup_path", "backup_ok"} {
+		if _, ok := m[k]; !ok {
+			t.Fatalf("ConfigStatus JSON 缺少字段 %q: %s", k, raw)
+		}
+	}
+	// 原文件与备份内容。
+	if data, rerr := os.ReadFile(cfgPath); rerr != nil || !bytes.Equal(data, garbage) {
+		t.Fatalf("startup 改写了原配置: %v / %q", rerr, data)
+	}
+	if data, rerr := os.ReadFile(st.BackupPath); rerr != nil || !bytes.Equal(data, garbage) {
+		t.Fatalf("备份文件内容不对: %v", rerr)
+	}
+	// startup 不得生成预设文件（只读降级跳过默认预设写盘）。
+	if _, err := os.Stat(filepath.Join(dir, "sshore", "presets.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("只读降级下不得生成 presets.toml，stat err=%v", err)
+	}
+
+	// 所有保存路径都必须失败且不写盘。
+	if err := a.SetSettings(config.AppSettings{Theme: "dark", FontScale: 1}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("SetSettings err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.saveUpdateSettings(update.Settings{Skipped: "1.2.3"}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("saveUpdateSettings err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.AddBookmark(config.Bookmark{Name: "x", Scope: "local", Path: "/x"}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("AddBookmark err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.AddRemoteRecent("prod", "/r"); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("AddRemoteRecent err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.AddLocalRecent("/l"); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("AddLocalRecent err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.SaveSftpUI(config.SftpUIState{}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("SaveSftpUI err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.saveConfig(); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("saveConfig err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.CreateTunnel(config.Tunnel{ID: "ro-t", Host: "prod-db", Mode: "local", ListenBind: "127.0.0.1", ListenPort: 59999, TargetHost: "127.0.0.1", TargetPort: 80}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("CreateTunnel err = %v, want ErrConfigReadOnly", err)
+	}
+	if _, err := a.CreateSyncRule(config.SyncRule{Host: "prod-01", Kind: "dir", RemotePath: "/r", LocalPath: "/l", PollIntervalS: 5}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("CreateSyncRule err = %v, want ErrConfigReadOnly", err)
+	}
+	if err := a.DeleteSyncRule("ro-rule"); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("DeleteSyncRule err = %v, want ErrConfigReadOnly", err)
+	}
+	// 只读降级下不仅不落盘，内存态也不得被修改（避免 UI 出现「显示已保存但磁盘没有」）。
+	if loc := a.ListLocations(); len(loc.Bookmarks) != 0 || len(loc.RemoteRecents) != 0 || len(loc.LocalRecents) != 0 {
+		t.Fatalf("只读降级下内存态被修改: %+v", loc)
+	}
+	if got := a.GetSettings(); got.Theme != "system" || got.UpdateSkippedVersion != "" {
+		t.Fatalf("只读降级下内存设置被修改: %+v", got)
+	}
+	if len(a.ListTunnels()) != 0 || len(a.ListSyncRules()) != 0 {
+		t.Fatalf("只读降级下规则列表不应变化: tunnels=%+v syncs=%+v", a.ListTunnels(), a.ListSyncRules())
+	}
+
+	// OnShutdown 也不得覆盖原文件，且不能留下迁移后的新配置。
+	shutdown()
+	if data, rerr := os.ReadFile(cfgPath); rerr != nil || !bytes.Equal(data, garbage) {
+		t.Fatalf("OnShutdown 覆盖了只读配置: %v / %q", rerr, data)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(cfgPath))
+	bakCount := 0
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "sshore.toml.bak-") {
+			bakCount++
+		}
+	}
+	if bakCount != 1 {
+		t.Fatalf("startup 应只产生 1 份备份，got %d (%v)", bakCount, entries)
+	}
+}
+
+// H5：备份失败（注入失败，不依赖 chmod/root 行为）同样进入只读降级，原文件绝不被改。
+func TestStartupCorruptConfigBackupFailureStillReadOnly(t *testing.T) {
+	injectStartupNoopCleanup(t)
+	dir, cfgPath := isolatedConfigPath(t)
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	garbage := []byte("not = [valid")
+	if err := os.WriteFile(cfgPath, garbage, 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldBackup := writeConfigBackup
+	writeConfigBackup = func(path string, data []byte) (string, error) {
+		return "", errors.New("simulated disk full")
+	}
+	t.Cleanup(func() { writeConfigBackup = oldBackup })
+
+	a := NewApp()
+	a.startup(context.Background())
+	var shutdownOnce stdsync.Once
+	shutdown := func() { shutdownOnce.Do(a.OnShutdown) }
+	t.Cleanup(shutdown)
+
+	st := a.GetConfigStatus()
+	if !st.ReadOnly {
+		t.Fatal("备份失败也必须进入只读降级")
+	}
+	if st.BackupOK || st.BackupPath != "" {
+		t.Fatalf("备份失败状态不对: %+v", st)
+	}
+	if !strings.Contains(st.Error, "备份失败") {
+		t.Fatalf("错误信息应说明备份失败: %q", st.Error)
+	}
+	if data, err := os.ReadFile(cfgPath); err != nil || !bytes.Equal(data, garbage) {
+		t.Fatalf("原配置被改写: %v", err)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(cfgPath))
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".bak-") {
+			t.Fatalf("备份失败时不应遗留 .bak 文件: %q", e.Name())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sshore", "presets.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("只读降级下不得生成 presets.toml，stat err=%v", err)
+	}
+	if err := a.SetSettings(config.AppSettings{Theme: "dark", FontScale: 1}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("SetSettings err = %v, want ErrConfigReadOnly", err)
+	}
+	shutdown()
+	if data, err := os.ReadFile(cfgPath); err != nil || !bytes.Equal(data, garbage) {
+		t.Fatalf("OnShutdown 覆盖了只读配置: %v", err)
+	}
+}
+
+// H5：配置路径存在但不可读（这里用目录触发 LoadConfig/ReadFile 失败，root 下也稳定）
+// → 只读降级、备份失败、绝不写盘。
+func TestStartupUnreadableConfigEntersReadOnly(t *testing.T) {
+	injectStartupNoopCleanup(t)
+	dir, cfgPath := isolatedConfigPath(t)
+	if err := os.MkdirAll(cfgPath, 0700); err != nil { // 配置文件路径是个目录
+		t.Fatal(err)
+	}
+	a := NewApp()
+	a.startup(context.Background())
+	var shutdownOnce stdsync.Once
+	shutdown := func() { shutdownOnce.Do(a.OnShutdown) }
+	t.Cleanup(shutdown)
+
+	st := a.GetConfigStatus()
+	if !st.ReadOnly {
+		t.Fatal("配置不可读必须进入只读降级")
+	}
+	if st.BackupOK || st.BackupPath != "" {
+		t.Fatalf("不可读时无法备份，状态不对: %+v", st)
+	}
+	if st.Error == "" || !strings.Contains(st.Error, "无法读取") {
+		t.Fatalf("错误信息应说明无法读取: %q", st.Error)
+	}
+	if fi, err := os.Stat(cfgPath); err != nil || !fi.IsDir() {
+		t.Fatalf("原配置目录被改动: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sshore", "presets.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("只读降级下不得生成 presets.toml，stat err=%v", err)
+	}
+	if err := a.SetSettings(config.AppSettings{Theme: "light", FontScale: 1}); !errors.Is(err, ErrConfigReadOnly) {
+		t.Fatalf("SetSettings err = %v, want ErrConfigReadOnly", err)
+	}
+	shutdown()
+	if fi, err := os.Stat(cfgPath); err != nil || !fi.IsDir() {
+		t.Fatalf("OnShutdown 改动/删除了配置路径: %v", err)
+	}
+}
+
+// H5：配置缺失不属于失败——保持原有"默认配置 + 迁移落盘 + 预设播种"行为且可写。
+func TestStartupMissingConfigStaysWritable(t *testing.T) {
+	injectStartupNoopCleanup(t)
+	dir, cfgPath := isolatedConfigPath(t)
+	a := NewApp()
+	a.startup(context.Background())
+	var shutdownOnce stdsync.Once
+	shutdown := func() { shutdownOnce.Do(a.OnShutdown) }
+	t.Cleanup(shutdown)
+
+	st := a.GetConfigStatus()
+	if st.ReadOnly || st.Error != "" || st.BackupOK || st.BackupPath != "" {
+		t.Fatalf("配置缺失不应只读: %+v", st)
+	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("配置缺失时 startup 应保持原有迁移落盘行为: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sshore", "presets.toml")); err != nil {
+		t.Fatalf("配置缺失时应正常播种预设文件: %v", err)
+	}
+	if err := a.SetSettings(config.AppSettings{Theme: "dark", FontScale: 1.25}); err != nil {
+		t.Fatalf("可写配置 SetSettings 失败: %v", err)
+	}
+	loaded, err := config.LoadConfig(cfgPath)
+	if err != nil || loaded.App.Theme != "dark" || loaded.App.FontScale != 1.25 {
+		t.Fatalf("设置未落盘: %+v err=%v", loaded, err)
+	}
+	shutdown()
+}
+
+// H5：正常配置仍走原有迁移落盘并保持可写，GetConfigStatus 报告非只读。
+func TestStartupHealthyConfigStaysWritableAfterMigration(t *testing.T) {
+	injectStartupNoopCleanup(t)
+	_, cfgPath := isolatedConfigPath(t)
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveConfig(cfgPath, &config.AppConfig{
+		RecentSFTP: []config.RecentSFTP{{Host: "prod", RemoteDir: "/x", LocalDir: "/y", TS: "t"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApp()
+	a.startup(context.Background())
+	var shutdownOnce stdsync.Once
+	shutdown := func() { shutdownOnce.Do(a.OnShutdown) }
+	t.Cleanup(shutdown)
+
+	st := a.GetConfigStatus()
+	if st.ReadOnly || st.Error != "" {
+		t.Fatalf("正常配置不应只读: %+v", st)
+	}
+	loaded, err := config.LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.LegacyMigrated || len(loaded.RemoteRecent) != 1 || len(loaded.LocalRecent) != 1 || len(loaded.RecentSFTP) != 0 {
+		t.Fatalf("正常配置的迁移落盘被破坏: %+v", loaded)
+	}
+	if err := a.SetSettings(config.AppSettings{Theme: "light", FontScale: 1}); err != nil {
+		t.Fatalf("正常配置应可写: %v", err)
+	}
+	shutdown()
+}
+
+// M1：saveConfig 必须用 saveMu 串行化"取快照+写盘"，旧快照不得后写覆盖新快照。
+func TestSaveConfigSerializesSnapshotAndWrite(t *testing.T) {
+	a := newTestApp(t)
+	a.cfgMu.Lock()
+	a.cfg.App.Theme = "dark"
+	a.cfgMu.Unlock()
+
+	oldDisk := saveConfigToDisk
+	t.Cleanup(func() { saveConfigToDisk = oldDisk })
+	firstInWrite := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var calls int32
+	saveConfigToDisk = func(p string, cfg *config.AppConfig) error {
+		if n := syncatomic.AddInt32(&calls, 1); n == 1 {
+			close(firstInWrite)
+			<-releaseFirst
+		}
+		return oldDisk(p, cfg)
+	}
+
+	done1 := make(chan error, 1)
+	go func() { done1 <- a.saveConfig() }()
+	select {
+	case <-firstInWrite:
+	case <-time.After(3 * time.Second):
+		t.Fatal("第一次 saveConfig 未进入写盘")
+	}
+	// 第一次已取到旧快照（dark）并阻塞在写盘；此时内存改为 light，并发发起第二次保存。
+	a.cfgMu.Lock()
+	a.cfg.App.Theme = "light"
+	a.cfgMu.Unlock()
+	done2 := make(chan error, 1)
+	go func() { done2 <- a.saveConfig() }()
+	time.Sleep(150 * time.Millisecond)
+	if got := syncatomic.LoadInt32(&calls); got != 1 {
+		close(releaseFirst)
+		t.Fatalf("并发 saveConfig 未经 saveMu 串行化就进入写盘（calls=%d）：旧快照可能覆盖新快照", got)
+	}
+	close(releaseFirst)
+	if err := <-done1; err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	if err := <-done2; err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	loaded, err := config.LoadConfig(a.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.App.Theme != "light" {
+		t.Fatalf("磁盘被旧快照覆盖: theme=%q want light", loaded.App.Theme)
+	}
+}
+
+// M1：cfgPath 为空时并发 saveConfig 的懒初始化必须安全（无数据竞争、只解析一次路径）。
+func TestSaveConfigLazyPathInitConcurrent(t *testing.T) {
+	_, cfgPath := isolatedConfigPath(t)
+	a := &App{cfg: config.DefaultAppConfig()}
+	const n = 8
+	var wg stdsync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.saveConfig(); err != nil {
+				t.Errorf("并发 saveConfig: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("默认配置路径未落盘: %v", err)
+	}
+	if a.cfgPath != cfgPath {
+		t.Fatalf("cfgPath 懒初始化结果 = %q, want %q", a.cfgPath, cfgPath)
+	}
+}
+
+// M1：SetSettings 用前端设置更新时保留后端归属字段 UpdateSkippedVersion；
+// 后端自己的跳过版本写入仍能正常落盘并存活于后续前端保存。
+func TestSetSettingsPreservesBackendSkippedVersion(t *testing.T) {
+	a := newTestApp(t)
+	a.cfgMu.Lock()
+	a.cfg.App.UpdateSkippedVersion = "2.0.0"
+	a.cfgMu.Unlock()
+	if err := a.SetSettings(config.AppSettings{Theme: "dark", FontScale: 1.1, UpdateSkippedVersion: "1.0.0"}); err != nil {
+		t.Fatalf("SetSettings: %v", err)
+	}
+	if got := a.GetSettings().UpdateSkippedVersion; got != "2.0.0" {
+		t.Fatalf("SetSettings 用前端旧值覆盖了后端跳过版本: %q", got)
+	}
+	loaded, err := config.LoadConfig(a.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.App.UpdateSkippedVersion != "2.0.0" {
+		t.Fatalf("落盘的跳过版本 = %q, want 2.0.0", loaded.App.UpdateSkippedVersion)
+	}
+
+	// 后端 Skip 更新后，再次前端全量保存仍不得丢失。
+	if err := a.saveUpdateSettings(update.Settings{Skipped: "2.1.0"}); err != nil {
+		t.Fatalf("saveUpdateSettings: %v", err)
+	}
+	if err := a.SetSettings(config.AppSettings{Theme: "light", FontScale: 1, UpdateSkippedVersion: "2.0.0"}); err != nil {
+		t.Fatalf("SetSettings 2: %v", err)
+	}
+	if got := a.GetSettings().UpdateSkippedVersion; got != "2.1.0" {
+		t.Fatalf("后端新跳过版本被覆盖: %q", got)
+	}
+	loaded, err = config.LoadConfig(a.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.App.UpdateSkippedVersion != "2.1.0" || loaded.App.Theme != "light" {
+		t.Fatalf("落盘状态不对: %+v", loaded.App)
+	}
+}
+
+// 新发现 #8 配套：cfg 未加载时 saveConfig 返回明确错误而不是 nil 解引用/写坏文件。
+func TestSaveConfigNilCfgReturnsErrorNotPanic(t *testing.T) {
+	a := &App{cfgPath: filepath.Join(t.TempDir(), "sshore.toml")}
+	if err := a.saveConfig(); err == nil {
+		t.Fatal("cfg 为 nil 时 saveConfig 必须返回错误")
+	}
+	if _, err := os.Stat(a.cfgPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cfg 为 nil 时不得写盘: %v", err)
+	}
+	// GetConfigStatus 在 startup 之前也不得 panic。
+	st := NewApp().GetConfigStatus()
+	if st.ReadOnly || st.Error != "" || st.BackupOK || st.BackupPath != "" {
+		t.Fatalf("未初始化状态不对: %+v", st)
+	}
+	if st.ConfigPath == "" {
+		t.Fatal("未初始化时 ConfigPath 应回退默认路径")
+	}
+}
+
+// ─── H7（app 层）/ M2 / 新发现 #8/#9 ────────────────────────────────────────
+
+// appFakeSpawner 让 app 层能注入可控的 forward spawner（不启动真实 ssh）。
+type appFakeSpawner struct {
+	startFunc func(name string, args []string, onLine func(string)) (*osutil.Process, error)
+}
+
+func (f *appFakeSpawner) Start(name string, args []string, onLine func(string)) (*osutil.Process, error) {
+	return f.startFunc(name, args, onLine)
+}
+
+// appAliveProcess 起一个存活数秒的真实进程（供 forward 启停用例）。
+func appAliveProcess() (*osutil.Process, error) {
+	if runtime.GOOS == "windows" {
+		return osutil.NewSpawner().Start("ping", []string{"-n", "31", "127.0.0.1"}, nil)
+	}
+	// 用 exec 让 sleep 接管 shell 的 PID：Stop 发 SIGINT 能直接命中目标进程，测试不必等 5s 兜底 Kill。
+	return osutil.NewSpawner().Start("sh", []string{"-c", "exec sleep 30"}, nil)
+}
+
+func freeAppPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func waitProcessExit(t *testing.T, p *osutil.Process) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		p.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("进程在 Stop/Start 闸门后仍未被回收（孤儿泄漏）")
+	}
+}
+
+// H7（app 层）：StartTunnel 只能按 ID 把 Enabled 置 true，不得用启动前读到的旧结构
+// 覆盖并发 UpdateTunnel 写入的新字段。
+func TestStartTunnelFieldUpdatePreservesConcurrentEdit(t *testing.T) {
+	a := newTestApp(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var procMu stdsync.Mutex
+	var proc *osutil.Process
+	a.forward = forward.NewCtrl(&appFakeSpawner{startFunc: func(name string, args []string, onLine func(string)) (*osutil.Process, error) {
+		close(entered)
+		<-release
+		p, err := appAliveProcess()
+		if err == nil {
+			procMu.Lock()
+			proc = p
+			procMu.Unlock()
+		}
+		return p, err
+	}}, func(forward.Event) {}, nil)
+	port := freeAppPort(t)
+	newPort := freeAppPort(t)
+	for newPort == port {
+		newPort = freeAppPort(t)
+	}
+	a.cfgMu.Lock()
+	a.cfg.Tunnels = []config.Tunnel{{
+		ID: "t1", Name: "old-name", Host: "prod-db", Mode: "local",
+		ListenBind: "127.0.0.1", ListenPort: port, TargetHost: "127.0.0.1", TargetPort: 80,
+	}}
+	a.cfgMu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.StartTunnel("t1") }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("StartTunnel 未进入 spawn")
+	}
+	upd := config.Tunnel{
+		ID: "t1", Name: "new-name", Host: "prod-db", Mode: "local",
+		ListenBind: "127.0.0.1", ListenPort: newPort, TargetHost: "127.0.0.1", TargetPort: 8080,
+	}
+	if err := a.UpdateTunnel(upd); err != nil {
+		close(release)
+		t.Fatalf("并发 UpdateTunnel: %v", err)
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("StartTunnel: %v", err)
+	}
+	got, ok := a.findTunnel("t1")
+	if !ok {
+		t.Fatal("tunnel missing")
+	}
+	if got.Name != "new-name" || got.ListenPort != newPort || got.TargetPort != 8080 {
+		t.Fatalf("StartTunnel 用旧结构覆盖了并发更新的字段: %+v", got)
+	}
+	if !got.Enabled {
+		t.Fatalf("StartTunnel 后 Enabled 应为 true: %+v", got)
+	}
+	if err := a.StopTunnel("t1"); err != nil {
+		t.Fatalf("StopTunnel: %v", err)
+	}
+	procMu.Lock()
+	p := proc
+	procMu.Unlock()
+	if p != nil {
+		_ = p.Kill() // 兜底清理：进程可能已被 Stop 的 SIGINT 终止
+		waitProcessExit(t, p)
+	}
+}
+
+// H7（app 层）：删除规则与启动并发时不得留下孤儿进程；StartTunnel 必须返回错误且
+// 进程被回收、内存/磁盘均无该规则。
+func TestDeleteTunnelDuringStartReapsProcess(t *testing.T) {
+	a := newTestApp(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var procMu stdsync.Mutex
+	var proc *osutil.Process
+	a.forward = forward.NewCtrl(&appFakeSpawner{startFunc: func(name string, args []string, onLine func(string)) (*osutil.Process, error) {
+		close(entered)
+		<-release
+		p, err := appAliveProcess()
+		if err == nil {
+			procMu.Lock()
+			proc = p
+			procMu.Unlock()
+		}
+		return p, err
+	}}, func(forward.Event) {}, nil)
+	port := freeAppPort(t)
+	a.cfgMu.Lock()
+	a.cfg.Tunnels = []config.Tunnel{{
+		ID: "tdel", Name: "del", Host: "prod-db", Mode: "local",
+		ListenBind: "127.0.0.1", ListenPort: port, TargetHost: "127.0.0.1", TargetPort: 80,
+	}}
+	a.cfgMu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- a.StartTunnel("tdel") }()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("StartTunnel 未进入 spawn")
+	}
+	if err := a.DeleteTunnel("tdel"); err != nil {
+		close(release)
+		t.Fatalf("并发 DeleteTunnel: %v", err)
+	}
+	close(release)
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("启动期间规则被删除，StartTunnel 必须返回错误")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("StartTunnel 未返回")
+	}
+	if _, ok := a.findTunnel("tdel"); ok {
+		t.Fatal("规则应已被删除")
+	}
+	if got := a.ListTunnels(); len(got) != 0 {
+		t.Fatalf("规则列表应为空: %+v", got)
+	}
+	procMu.Lock()
+	p := proc
+	procMu.Unlock()
+	if p != nil {
+		waitProcessExit(t, p)
+	}
+}
+
+// H7（app 层）：UpdateTunnel 强制写 Enabled=false；即使调用方快照里带着旧的
+// Enabled=true（例如运行中编辑、或并发 Stop 刚把配置置 false），也绝不写回
+// "配置说在跑但进程并未启动" 的脱节状态。
+func TestUpdateTunnelForcesDisabledEvenWithStaleEnabled(t *testing.T) {
+	a := newTestApp(t)
+	a.forward = forward.NewCtrl(&appFakeSpawner{startFunc: func(name string, args []string, onLine func(string)) (*osutil.Process, error) {
+		t.Error("UpdateTunnel 不应 spawn 进程")
+		return nil, errors.New("should not spawn")
+	}}, func(forward.Event) {}, nil)
+	port := freeAppPort(t)
+	a.cfgMu.Lock()
+	a.cfg.Tunnels = []config.Tunnel{{
+		ID: "tupd", Name: "old", Host: "prod-db", Mode: "local",
+		ListenBind: "127.0.0.1", ListenPort: port, TargetHost: "127.0.0.1", TargetPort: 80,
+	}}
+	a.cfgMu.Unlock()
+	upd := config.Tunnel{
+		ID: "tupd", Name: "new", Host: "prod-db", Mode: "local",
+		ListenBind: "127.0.0.1", ListenPort: port, TargetHost: "127.0.0.1", TargetPort: 8080,
+		Enabled: true, // 旧前端快照/并发 Stop 残余
+	}
+	if err := a.UpdateTunnel(upd); err != nil {
+		t.Fatalf("UpdateTunnel: %v", err)
+	}
+	got, ok := a.findTunnel("tupd")
+	if !ok {
+		t.Fatal("tunnel missing")
+	}
+	if got.Enabled {
+		t.Fatalf("UpdateTunnel 不得把 Enabled=true 写回: %+v", got)
+	}
+	if got.Name != "new" || got.TargetPort != 8080 {
+		t.Fatalf("字段更新未生效: %+v", got)
+	}
+}
+
+// M2：同步规则 ID 白名单校验、空 ID 由后端生成、显式 ID 去重。
+func TestCreateSyncRuleValidatesAndNormalizesID(t *testing.T) {
+	a := newTestApp(t)
+	if _, err := a.CreateSyncRule(config.SyncRule{
+		ID: "../evil", Host: "prod-01", Kind: "dir", RemotePath: "/r", LocalPath: "/l", PollIntervalS: 5,
+	}); err == nil {
+		t.Fatal("含路径穿越的同步规则 ID 必须被拒绝")
+	}
+	if len(a.ListSyncRules()) != 0 {
+		t.Fatal("被拒绝的规则不得入库")
+	}
+	created, err := a.CreateSyncRule(config.SyncRule{
+		Host: "prod-01", Kind: "dir", RemotePath: "/r", LocalPath: "/l", PollIntervalS: 5,
+	})
+	if err != nil || created.ID == "" {
+		t.Fatalf("空 ID 应由后端生成: %+v err=%v", created, err)
+	}
+	explicit, err := a.CreateSyncRule(config.SyncRule{
+		ID: "  spaced_id-1  ", Host: "prod-01", Kind: "dir", RemotePath: "/r2", LocalPath: "/l", PollIntervalS: 5,
+	})
+	if err != nil || explicit.ID != "spaced_id-1" {
+		t.Fatalf("显式 ID 应去首尾空白并通过白名单: %+v err=%v", explicit, err)
+	}
+	if _, err := a.CreateSyncRule(config.SyncRule{
+		ID: "spaced_id-1", Host: "prod-01", Kind: "dir", RemotePath: "/r3", LocalPath: "/l", PollIntervalS: 5,
+	}); err == nil {
+		t.Fatal("重复的显式 ID 必须被拒绝")
+	}
+}
+
+// M2：UpdateSyncRule 必须校验 ID、调用 Normalize、并做排除自身的去重。
+func TestUpdateSyncRuleNormalizeAndDedup(t *testing.T) {
+	a := newTestApp(t)
+	r1 := config.SyncRule{ID: "r1", Host: "prod", Kind: "dir", RemotePath: "/r1", LocalPath: "/l1", PollIntervalS: 5}
+	r2 := config.SyncRule{ID: "r2", Host: "prod", Kind: "dir", RemotePath: "/r2", LocalPath: "/l2", PollIntervalS: 5}
+	if _, err := a.CreateSyncRule(r1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.CreateSyncRule(r2); err != nil {
+		t.Fatal(err)
+	}
+	// 与 r1 完全同键的更新必须被拒绝（排除自身后仍撞 r1）。
+	dup := r2
+	dup.RemotePath, dup.LocalPath = r1.RemotePath, r1.LocalPath
+	if err := a.UpdateSyncRule(dup); err == nil {
+		t.Fatal("UpdateSyncRule 必须拒绝与其它规则完全相同的配置")
+	}
+	// 自身更新：不撞自己，且 Normalize 生效（Excludes=nil → 默认排除集）。
+	self := r1
+	self.Excludes = nil
+	self.PollIntervalS = 9
+	if err := a.UpdateSyncRule(self); err != nil {
+		t.Fatalf("自身更新不应被判重复: %v", err)
+	}
+	got, ok := a.findSyncRule("r1")
+	if !ok {
+		t.Fatal("r1 missing")
+	}
+	if got.Excludes == nil || len(got.Excludes) == 0 || got.PollIntervalS != 9 {
+		t.Fatalf("UpdateSyncRule 未调用 Normalize: %+v", got)
+	}
+	// 非法/空 ID 更新必须被拒绝。
+	for _, id := range []string{"../x", "bad/id", "", "   "} {
+		bad := self
+		bad.ID = id
+		if err := a.UpdateSyncRule(bad); err == nil {
+			t.Fatalf("UpdateSyncRule 必须拒绝非法 ID %q", id)
+		}
+	}
+	// 更新不存在的合法 ID → not found。
+	missing := self
+	missing.ID = "nope"
+	if err := a.UpdateSyncRule(missing); err == nil {
+		t.Fatal("更新不存在的规则必须报错")
+	}
+}
+
+// M2：DeleteSyncRule 先校验 ID（防 ../ 越界删文件），合法规则删除时清理状态文件。
+func TestDeleteSyncRuleValidatesIDBeforePath(t *testing.T) {
+	dir, _ := isolatedConfigPath(t)
+	a := newTestApp(t)
+	sd := stateDir()
+	if err := os.MkdirAll(sd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(dir, "sshore", "victim.json")
+	if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DeleteSyncRule("../../victim"); err == nil {
+		t.Fatal("含 ../ 的 DeleteSyncRule ID 必须被拒绝")
+	}
+	if data, err := os.ReadFile(victim); err != nil || string(data) != "keep" {
+		t.Fatalf("路径穿越防护失效，victim 被删/改: %v", err)
+	}
+	if err := a.DeleteSyncRule("../evil"); err == nil {
+		t.Fatal("删除规则 ID 白名单校验必须生效")
+	}
+	// 合法规则：创建 → 写状态文件 → 删除 → 状态文件被清理。
+	created, err := a.CreateSyncRule(config.SyncRule{ID: "good1", Host: "prod", Kind: "dir", RemotePath: "/r", LocalPath: t.TempDir(), PollIntervalS: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateFile := filepath.Join(sd, "sync-"+created.ID+".json")
+	if err := os.WriteFile(stateFile, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.DeleteSyncRule(created.ID); err != nil {
+		t.Fatalf("DeleteSyncRule: %v", err)
+	}
+	if _, err := os.Stat(stateFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("删除规则应清理状态文件: %v", err)
+	}
+	if _, ok := a.findSyncRule(created.ID); ok {
+		t.Fatal("规则应已从配置移除")
+	}
+}
+
+// H7（app 层）：StopSyncRule 只改 Enabled，不覆盖其它字段；未运行规则仍幂等。
+func TestStopSyncRuleFieldUpdatePreservesOtherFields(t *testing.T) {
+	a := newTestApp(t)
+	a.cfgMu.Lock()
+	a.cfg.Syncs = []config.SyncRule{{
+		ID: "rule-keep", Name: "保留名称", Host: "prod-01", Kind: "dir",
+		RemotePath: "/r", LocalPath: "/l", PollIntervalS: 5, MaxDepth: 3, Enabled: true,
+	}}
+	a.cfgMu.Unlock()
+	if err := a.StopSyncRule("rule-keep"); err != nil {
+		t.Fatalf("StopSyncRule: %v", err)
+	}
+	got, ok := a.findSyncRule("rule-keep")
+	if !ok {
+		t.Fatal("StopSyncRule 不得删除规则")
+	}
+	if got.Enabled || got.Name != "保留名称" || got.MaxDepth != 3 || got.RemotePath != "/r" {
+		t.Fatalf("StopSyncRule 覆盖了其它字段: %+v", got)
+	}
+}
+
+// 新发现 #9：RenameLocal 目标已存在且任一方为目录时明确拒绝，绝不先删目标。
+func TestRenameLocalRefusesDirectoryTargets(t *testing.T) {
+	a := &App{}
+	dir := t.TempDir()
+
+	// 目录 → 已存在目录（目标内有 marker，绝不能被先删）
+	srcDir := filepath.Join(dir, "srcD")
+	dstDir := filepath.Join(dir, "dstD")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dstDir, "keep.txt")
+	if err := os.WriteFile(marker, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RenameLocal(srcDir, dstDir); err == nil {
+		t.Fatal("目录覆盖已存在目录必须被拒绝")
+	} else if !strings.Contains(err.Error(), "拒绝覆盖") {
+		t.Fatalf("错误信息应明确中文说明拒绝覆盖: %v", err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "keep" {
+		t.Fatalf("目标目录被先删/改: %v", err)
+	}
+	if fi, err := os.Stat(srcDir); err != nil || !fi.IsDir() {
+		t.Fatalf("源目录被移动/删除: %v", err)
+	}
+
+	// 文件 → 已存在目录
+	srcFile := filepath.Join(dir, "srcFile.txt")
+	if err := os.WriteFile(srcFile, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RenameLocal(srcFile, dstDir); err == nil {
+		t.Fatal("文件覆盖已存在目录必须被拒绝")
+	} else if !strings.Contains(err.Error(), "拒绝覆盖") {
+		t.Fatalf("错误信息应明确中文说明拒绝覆盖: %v", err)
+	}
+	if _, err := os.Stat(srcFile); err != nil {
+		t.Fatalf("源文件不应被删: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("目标目录内容不应被删: %v", err)
+	}
+
+	// 目录 → 已存在文件
+	dstFile := filepath.Join(dir, "dstFile.txt")
+	if err := os.WriteFile(dstFile, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RenameLocal(srcDir, dstFile); err == nil {
+		t.Fatal("目录覆盖已存在文件必须被拒绝")
+	} else if !strings.Contains(err.Error(), "拒绝覆盖") {
+		t.Fatalf("错误信息应明确中文说明拒绝覆盖: %v", err)
+	}
+	if data, err := os.ReadFile(dstFile); err != nil || string(data) != "old" {
+		t.Fatalf("目标文件被改: %v", err)
+	}
+	if fi, err := os.Stat(srcDir); err != nil || !fi.IsDir() {
+		t.Fatalf("源目录不应被删: %v", err)
+	}
+}
+
+// 新发现 #9：文件→文件保持 os.Rename 原子覆盖；目标不存在时正常改名。
+func TestRenameLocalFileToFileAndNewPaths(t *testing.T) {
+	a := &App{}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "a.txt")
+	dst := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(src, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RenameLocal(src, dst); err != nil {
+		t.Fatalf("文件→文件覆盖应成功: %v", err)
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "new" {
+		t.Fatalf("文件→文件覆盖内容不对: %v %q", err, data)
+	}
+	if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("源文件应已移走: %v", err)
+	}
+	// 目标不存在：文件与目录都能正常改名。
+	src2 := filepath.Join(dir, "c.txt")
+	dst2 := filepath.Join(dir, "d.txt")
+	if err := os.WriteFile(src2, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RenameLocal(src2, dst2); err != nil {
+		t.Fatalf("目标不存在改名失败: %v", err)
+	}
+	mvDir := filepath.Join(dir, "mvdir")
+	if err := os.MkdirAll(mvDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RenameLocal(mvDir, filepath.Join(dir, "moved")); err != nil {
+		t.Fatalf("目录改名到不存在目标失败: %v", err)
+	}
+}
+
+// 新发现 #8：DeleteLocal 安全闸门覆盖 UNC 根、扩展/设备路径根与大小写不敏感的 home。
+func TestCheckDeletablePathRootsAndExtended(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	}
+	bs := string(rune(92)) // 反斜杠，避免源码里的转义噪音
+	unc := bs + bs + "server" + bs + "share"
+	ext := bs + bs + "?" + bs
+	dev := bs + bs + "." + bs
+	rejected := []string{
+		"",
+		"   ",
+		unc, unc + bs,
+		"//server/share",
+		"//server/share/",
+		ext + "C:" + bs,
+		ext + "C:",
+		ext + "UNC" + bs + "server" + bs + "share",
+		ext + "UNC" + bs + "server" + bs + "share" + bs,
+		dev + "C:" + bs,
+		dev + "PhysicalDrive0",
+		"C:",
+		"C:/",
+		strings.ToUpper(home),
+		home + string(filepath.Separator),
+	}
+	for _, p := range rejected {
+		err := checkDeletablePath(p)
+		if err == nil {
+			t.Fatalf("%q 必须被拒绝", p)
+		}
+		if !strings.Contains(err.Error(), "拒绝删除") {
+			t.Fatalf("%q 拒绝信息应含「拒绝删除」: %v", p, err)
+		}
+	}
+	allowed := []string{
+		home + string(filepath.Separator) + "sub",
+		unc + bs + "sub",
+		ext + "C:" + bs + "Users" + bs + "foo",
+		ext + "UNC" + bs + "server" + bs + "share" + bs + "sub",
+		"C:" + bs + "Users" + bs + "foo",
+	}
+	for _, p := range allowed {
+		if err := checkDeletablePath(p); err != nil {
+			t.Fatalf("%q 应被允许: %v", p, err)
+		}
+	}
+	// DeleteLocal 入口同样要在 filepath.Abs 之前拦住原始 UNC/盘符根（跨平台一致）。
+	for _, p := range []string{unc, "C:" + bs} {
+		if err := (&App{}).DeleteLocal(p); err == nil {
+			t.Fatalf("DeleteLocal(%q) 必须拒绝根路径", p)
+		}
+	}
+}
+
+// 新发现 #7（app 绑定侧）：SFTP 入口统一校验 host，禁止 '-' 开头等会被 ssh/sftp
+// 当成选项的别名；合法 alias 仍可正常执行到后端。
+func TestSftpBindingsRejectInvalidHost(t *testing.T) {
+	a := appWithFakeSFTP(t, "")
+	const bad = "-oProxyCommand=evil"
+	if err := a.SftpConnect(bad); err == nil {
+		t.Fatal("SftpConnect 必须拒绝非法 host")
+	}
+	if err := a.SftpDisconnect(bad); err == nil {
+		t.Fatal("SftpDisconnect 必须拒绝非法 host")
+	}
+	if _, err := a.SftpList(bad, "", "/"); err == nil {
+		t.Fatal("SftpList 必须拒绝非法 host")
+	}
+	if _, err := a.SftpHome(bad); err == nil {
+		t.Fatal("SftpHome 必须拒绝非法 host")
+	}
+	if err := a.SftpGet("t1", bad, "", "/r", "/l", false, ""); err == nil {
+		t.Fatal("SftpGet 必须拒绝非法 host")
+	}
+	if err := a.SftpPut("t1", bad, "", "/l", "/r", false, ""); err == nil {
+		t.Fatal("SftpPut 必须拒绝非法 host")
+	}
+	if err := a.SftpRemove(bad, "", "/r"); err == nil {
+		t.Fatal("SftpRemove 必须拒绝非法 host")
+	}
+	if err := a.SftpMkdir(bad, "", "/r"); err == nil {
+		t.Fatal("SftpMkdir 必须拒绝非法 host")
+	}
+	if a.SftpProbe(bad) {
+		t.Fatal("SftpProbe 对非法 host 必须返回 false")
+	}
+	if a.SftpConnected(bad) {
+		t.Fatal("SftpConnected 对非法 host 必须返回 false")
+	}
+	if _, err := a.SftpSearch(RemoteSearchRequest{ID: "s1", Host: bad, Root: "/", Pattern: "x"}); err == nil {
+		t.Fatal("SftpSearch 必须拒绝非法 host")
+	}
+	// 合法 alias 仍可执行到后端（批量假 runner 返回空 stdout，SftpGet 走既有成功路径）。
+	if err := a.SftpGet("t-ok", "prod-db", "", "/r/a", "/l/a", false, ""); err != nil {
+		t.Fatalf("合法 host 不应被误拒: %v", err)
 	}
 }

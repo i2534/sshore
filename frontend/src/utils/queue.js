@@ -24,6 +24,26 @@ export function summarizeQueue(transfers) {
   return out
 }
 
+// 队列行的展示状态：未派发的排队项（pending=true，内部状态仍是「处理中」以便取消/汇总逻辑
+// 保持一致）显示为「排队中」，不再谎称已经在传输。
+export function displayStatus(t) {
+  if (t && t.status === RUNNING_TEXT && t.pending) return '排队中'
+  return t && t.status ? t.status : ''
+}
+
+// 运行中耗时：排队未派发项从派发时刻（startedAt 由 dispatchTransfer 在真正开始时写入）起算，
+// 排队期间恒为 0，避免把排队等待时间混进传输耗时。
+export function elapsedOf(t, now) {
+  if (!t) return 0
+  if (t.status === RUNNING_TEXT) {
+    if (t.pending) return 0
+    const started = Number(t.startedAt || 0)
+    if (!(started > 0)) return 0
+    return Math.max(0, Math.floor((Number(now) - started) / 1000))
+  }
+  return Number(t.elapsed) || 0
+}
+
 export function directionArrow(direction) {
   if (direction === 'download') return '⬇'
   if (direction === 'upload') return '⬆'
@@ -54,6 +74,22 @@ export const CANCEL_FAILED_TEXT = '未能取消'
 export const WAITING_FRAME_TEXT = '等待进度上报…'
 export const SCANNING_TEXT = '准备中…'
 export const UNKNOWN_PROGRESS_TEXT = '未知进度'
+
+// 传输队列上限：只增不减会让长会话 DOM/内存无限增长。优先回收最旧的终态项；
+// 仍在进行/排队的项不丢弃（宁可暂时超限，也不隐藏用户正在等待的任务）。
+export const TRANSFER_QUEUE_CAP = 200
+const TERMINAL_STATUSES = new Set([DONE_TEXT, FAILED_TEXT, CANCELLED_TEXT, SKIPPED_TEXT])
+
+export function pushTransfer(list, rec, cap = TRANSFER_QUEUE_CAP) {
+  if (!Array.isArray(list) || !rec) return list
+  list.push(rec)
+  while (list.length > cap) {
+    const idx = list.findIndex((t) => t && TERMINAL_STATUSES.has(t.status))
+    if (idx < 0) break
+    list.splice(idx, 1)
+  }
+  return list
+}
 
 // 临时文件中缀：必须与 Go 侧 sftp.PartMarker（internal/sftp/partname.go:12）逐字一致。
 // 命名规则：<name>.sshore-sftppart-…（常规）或 .sshore-sftppart-…（退化短名），
@@ -264,6 +300,28 @@ export function applyBatchCancel(transfers, rec) {
 // dispatchTransfer 开头会把 cancelRequested 清掉并把该项真的发出去（I2）。
 export function shouldDispatch(rec) {
   return !!rec && !rec.batchAborted
+}
+
+// cancelPendingBatch：中止一批里尚未派发的排队项（如切主机）。终态写入仍只发生在 queue.js。
+export function cancelPendingBatch(records, reason = '已取消，停止后续项') {
+  const cancelled = []
+  for (const r of records || []) {
+    if (!r || r.status !== RUNNING_TEXT || !r.pending) continue
+    r.batchAborted = true
+    r.status = CANCELLED_TEXT
+    r.reason = reason
+    r.pending = false
+    r.pendingCancel = false
+    cancelled.push(r)
+  }
+  return cancelled
+}
+
+// abortPendingForHost：主机切换后，作废属于旧主机且尚未派发的排队项（不触碰在飞项：
+// 在飞项绑定发起时主机快照，终态由它自己的返回决定）。
+export function abortPendingForHost(transfers, currentHost, reason = '已切换主机，停止派发') {
+  const stale = (transfers || []).filter((r) => r && r.pending && r.status === RUNNING_TEXT && r.host && r.host !== currentHost)
+  return cancelPendingBatch(stale, reason)
 }
 
 // hasCancelled：本批是否出现过「取消」终态。

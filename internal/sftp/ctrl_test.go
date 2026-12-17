@@ -731,20 +731,26 @@ func TestPutRecursiveRunsSftp(t *testing.T) {
 	src := t.TempDir()
 	makeLocalTree(t, src, map[string]string{"x.txt": "X"})
 	fr := &fakeRunner{}
+	// 第 1 次 run 是上传批；第 2 次是新增的目录存在性校验（M4），为两个应建目录提供 ls 输出。
+	fr.push(osutil.Outcome{ExitCode: 0})
+	fr.push(osutil.Outcome{ExitCode: 0, Stdout: mockLs("/remote") + mockLs("/remote/dir")})
 	c := NewBatchBackend(fr.run, nil)
 	if err := c.PutRecursive("h", "", src, "/remote/dir"); err != nil {
 		t.Fatalf("PutRecursive: %v", err)
 	}
-	if len(fr.calls) != 1 || fr.calls[0].name != "sftp" {
-		t.Fatalf("calls = %+v", fr.calls)
+	if len(fr.calls) != 2 || fr.calls[0].name != "sftp" || fr.calls[1].name != "sftp" {
+		t.Fatalf("应对上传批 + 目录校验批各调一次 sftp，got %+v", fr.calls)
 	}
 	fr.mu.Lock()
 	defer fr.mu.Unlock()
-	if len(fr.batches) != 1 {
-		t.Fatalf("必须恰好一条批处理脚本, got %d", len(fr.batches))
+	if len(fr.batches) != 2 {
+		t.Fatalf("应有上传批 + 目录校验批两条批处理脚本, got %d", len(fr.batches))
 	}
 	if got := string(fr.batches[0]); !strings.Contains(got, `"/remote/dir/x.txt"`) || !strings.Contains(got, "-mkdir ") {
 		t.Fatalf("批处理脚本必须建目录 + 逐文件 put 到最终路径, got %q", got)
+	}
+	if got := string(fr.batches[1]); !strings.Contains(got, "-ls -la \"/remote\"") || !strings.Contains(got, "-ls -la \"/remote/dir\"") {
+		t.Fatalf("目录校验批应列出本次应建目录, got %q", got)
 	}
 }
 

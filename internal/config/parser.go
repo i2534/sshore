@@ -5,12 +5,12 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	osuser "os/user"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/kevinburke/ssh_config"
 
@@ -254,17 +254,37 @@ const sshGTimeout = 5 * time.Second
 // defaultSSHGRun 以 5s 超时运行 `ssh -G <alias>` 并返回其 stdout。
 // 声明为变量而非函数，便于测试在不依赖真实 ssh 二进制的情况下验证接线。
 //
-// 这是本包**真实 exec 的那一层**：命令名交给 osutil 的 OpenSSH 解析器
-// （windows/386 上 WOW64 会把 System32 重定向到没有 OpenSSH 的 SysWOW64，
-// 见 internal/osutil/execpath.go），参数列表逐字不变。
+// M7：走 osutil.NewCtxRunner()（Windows 隐藏控制台窗口、Unix 独立进程组并在
+// ctx 超时时杀整组、命令名经 OpenSSH 解析器），不再直接 exec.CommandContext；
+// 同时拒绝 '-' 开头 alias，避免被 ssh 解析成选项（如 -oProxyCommand=...）。
 var defaultSSHGRun = func(alias string) (string, error) {
+	if err := validateSSHGAlias(alias); err != nil {
+		return "", err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), sshGTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, osutil.SSHExecutable(), "-G", alias).Output()
+	out, err := osutil.NewCtxRunner()(ctx, "ssh", "-G", alias)
 	if err != nil {
 		return "", err
 	}
-	return string(out), nil
+	if out.ExitCode != 0 {
+		return "", fmt.Errorf("ssh -G %s: exit %d: %s", alias, out.ExitCode, strings.TrimSpace(out.Stderr))
+	}
+	return out.Stdout, nil
+}
+
+// validateSSHGAlias 拒绝空 alias、'-' 开头（会被 ssh 当成选项）以及含空白/控制
+// 字符的 alias（M7）。
+func validateSSHGAlias(alias string) error {
+	if alias == "" || strings.HasPrefix(alias, "-") {
+		return fmt.Errorf("invalid ssh alias %q", alias)
+	}
+	for _, r := range alias {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("invalid ssh alias %q", alias)
+		}
+	}
+	return nil
 }
 
 // EnumerateHostsDetailed 在 EnumerateHosts 基础上，用 ssh -G 的权威值富化每个

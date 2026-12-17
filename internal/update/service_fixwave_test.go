@@ -69,8 +69,6 @@ func TestConcurrentStartDownloadOnlyOneRequest(t *testing.T) {
 	svc.info.State = StateAvailable
 	svc.info.Latest = "v0.7.0"
 	svc.mu.Unlock()
-	_ = os.Remove(partPath())
-
 	const n = 8
 	start := make(chan struct{})
 	errs := make([]error, n)
@@ -133,9 +131,9 @@ func TestConcurrentApplyOnlyOneLaunch(t *testing.T) {
 	var launches int32
 	svc, _ := newSvc(t, "v0.6.0", func(o *Options) {
 		o.ExePath = exe
-		o.Launch = func(string, string, []string, []string) error {
+		o.Launch = func(string, string, []string, []string) (int, error) {
 			atomic.AddInt32(&launches, 1)
-			return nil
+			return 4242, nil
 		}
 	})
 	svc.mu.Lock()
@@ -206,7 +204,7 @@ func TestApplySucceedsForDevBuild(t *testing.T) {
 	launched := false
 	svc, _ := newSvc(t, "dev", func(o *Options) {
 		o.ExePath = exe
-		o.Launch = func(string, string, []string, []string) error { launched = true; return nil }
+		o.Launch = func(string, string, []string, []string) (int, error) { launched = true; return 4242, nil }
 	})
 	svc.mu.Lock()
 	svc.info.State = StateReady

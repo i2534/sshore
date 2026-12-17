@@ -111,7 +111,7 @@ func TestResumePendingForDevBuild(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p, ok := ResumePending(dir, "dev")
+	p, ok := ResumePending(filepath.Join(dir, "sshore"), "dev")
 	if !ok {
 		t.Fatal("dev 构建必须能识别出 pending sshore.v0.7.0")
 	}
@@ -127,7 +127,7 @@ func TestResumePending(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p, ok := ResumePending(dir, "v0.6.0")
+	p, ok := ResumePending(filepath.Join(dir, "sshore"), "v0.6.0")
 	if !ok {
 		t.Fatal("应识别出待安装文件 sshore.v0.7.0")
 	}
@@ -140,7 +140,53 @@ func TestResumePending(t *testing.T) {
 	dir2 := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir2, "sshore"), []byte("x"), 0o755)
 	_ = os.WriteFile(filepath.Join(dir2, "sshore.v0.6.0"), []byte("x"), 0o755)
-	if _, ok := ResumePending(dir2, "v0.7.0"); ok {
+	if _, ok := ResumePending(filepath.Join(dir2, "sshore"), "v0.7.0"); ok {
 		t.Fatal("备份不能被当成待安装文件")
+	}
+}
+
+// ResumePending 必须把实际 exePath 当作 Target（不再固定拼 sshore）：
+// 自定义可执行文件名下自检恢复的 ready 才能替换正确目标。
+func TestResumePendingUsesActualExePathAsTarget(t *testing.T) {
+	dir := t.TempDir()
+	custom := filepath.Join(dir, "sshore-custom")
+	for _, n := range []string{"sshore-custom", "sshore.v0.7.0"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, ok := ResumePending(custom, "v0.6.0")
+	if !ok {
+		t.Fatal("应识别出待安装文件 sshore.v0.7.0")
+	}
+	if p.Target != custom {
+		t.Fatalf("Target 必须是实际 exePath %q, got %q", custom, p.Target)
+	}
+	if p.ExeDir != dir {
+		t.Fatalf("ExeDir = %q, want %q", p.ExeDir, dir)
+	}
+	if filepath.Base(p.Pending) != "sshore.v0.7.0" {
+		t.Fatalf("Pending = %q, want sshore.v0.7.0", p.Pending)
+	}
+}
+
+// Windows 下自定义 exe 名（xxx.exe）恢复时 Target 同样必须是实际 exePath，且 Pending 保留 .exe。
+func TestResumePendingWindowsCustomExeTarget(t *testing.T) {
+	dir := t.TempDir()
+	custom := filepath.Join(dir, "sshore-custom.exe")
+	for _, n := range []string{"sshore-custom.exe", "sshore.v0.7.0.exe"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, ok := ResumePending(custom, "v0.6.0")
+	if !ok {
+		t.Fatal("应识别出 pending sshore.v0.7.0.exe")
+	}
+	if p.Target != custom {
+		t.Fatalf("Target 必须是实际 exePath %q, got %q", custom, p.Target)
+	}
+	if filepath.Base(p.Pending) != "sshore.v0.7.0.exe" {
+		t.Fatalf("Pending = %q, want sshore.v0.7.0.exe", p.Pending)
 	}
 }

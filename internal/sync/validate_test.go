@@ -50,3 +50,40 @@ func TestValidateSyncRuleRejectsMirrorDeleteForFile(t *testing.T) {
 		t.Fatalf("应拒绝 kind=file 且 mirror_delete=true，得到 %v", err)
 	}
 }
+
+// M2：规则 ID 会被拼进状态文件名 sync-<id>.json，必须非空且符合白名单，
+// 防止 ../ 之类的 ID 在删除/写状态时越界。
+func TestValidateSyncRuleIDWhitelist(t *testing.T) {
+	for _, id := range []string{"", "   ", "a/b", "../x", "a b", "a.b", "a:b", "a\\b", "中文"} {
+		r := validRule()
+		r.ID = id
+		if err := ValidateSyncRule(r); err == nil {
+			t.Fatalf("非法规则 ID %q 必须被拒绝", id)
+		}
+	}
+	for _, id := range []string{"x", "rule-1", "rule_2", "ABCdef0123", "a"} {
+		r := validRule()
+		r.ID = id
+		if err := ValidateSyncRule(r); err != nil {
+			t.Fatalf("合法规则 ID %q 被拒绝: %v", id, err)
+		}
+	}
+}
+
+// M5（决策 A）：只支持 /...、~、~/...；~user / ~foo 必须在后端校验层拒绝。
+func TestValidateSyncRuleTildeRemotePath(t *testing.T) {
+	for _, p := range []string{"/srv/conf", "/", "~", "~/", "~/conf", "~/conf/sub"} {
+		r := validRule()
+		r.RemotePath = p
+		if err := ValidateSyncRule(r); err != nil {
+			t.Fatalf("合法远端路径 %q 被拒绝: %v", p, err)
+		}
+	}
+	for _, p := range []string{"~user", "~user/conf", "~foo", "~foo/bar", "relative/path"} {
+		r := validRule()
+		r.RemotePath = p
+		if err := ValidateSyncRule(r); err == nil {
+			t.Fatalf("非法远端路径 %q 必须被拒绝", p)
+		}
+	}
+}

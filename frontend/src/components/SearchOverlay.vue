@@ -3,6 +3,7 @@ import { ref, watch, nextTick, onUnmounted } from 'vue'
 import { EventsOn } from '../../wailsjs/runtime/runtime'
 import { SftpSearch, LocalSearch, SearchCancel } from '../../wailsjs/go/main/App'
 import { EMPTY_PATTERN_HINT, shouldSearch } from '../utils/searchbox'
+import { isImeCommit } from '../utils/pathbar'
 
 const props = defineProps({
   visible: Boolean,
@@ -32,7 +33,10 @@ function title() {
     : '🔍 在 ' + props.root + ' 下递归搜索'
 }
 
-async function run() {
+async function run(ev) {
+  // IME 守卫必须挂在 keydown（@keydown.enter）上：WebKit 在 compositionend 之后补发的
+  // keyup 上 isComposing=false，keyup 版守卫等于没有（见 utils/pathbar.isImeCommit）。
+  if (isImeCommit(ev)) return
   // 空模式不查询：后端把空 pattern 解释为「匹配全部」（internal/sftp/search.go 的注释），
   // 一打开就查 = 无条件全量扫描 + 最多 500 条命中，见 utils/searchbox.js。
   if (!shouldSearch(pattern.value)) {
@@ -109,7 +113,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="visible" class="ui-overlay search-overlay">
+  <div v-if="visible" class="ui-overlay search-overlay" @keydown.stop>
     <div class="panel">
       <div class="head">
         <span class="ftitle">{{ title() }}</span>
@@ -118,7 +122,7 @@ onUnmounted(() => {
         <button @click="emit('close')">关闭</button>
       </div>
       <div class="bar">
-        <input v-model="pattern" placeholder="名称匹配（支持 * ?）" @keyup.enter="run" />
+        <input v-model="pattern" placeholder="名称匹配（支持 * ?）" @keydown.enter.stop="run" />
         <button @click="run">搜索</button>
       </div>
       <p v-if="errorText" class="err">{{ errorText }}</p>

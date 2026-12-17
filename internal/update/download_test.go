@@ -104,3 +104,28 @@ func TestFreeSpace(t *testing.T) {
 		t.Fatalf("可用空间应大于 0: %d", n)
 	}
 }
+
+// M8：Download 以 O_EXCL 创建 dest，遇到预置符号链接必须失败且不写穿目标文件。
+func TestDownloadRefusesSymlinkDest(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("PAYLOAD"))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("ORIGINAL"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "download.part")
+	if err := os.Symlink(victim, dest); err != nil {
+		t.Skipf("当前环境无法创建符号链接: %v", err)
+	}
+	err := (&Client{HTTP: srv.Client()}).Download(context.Background(), srv.URL, dest, DownloadOpt{IdleTimeout: time.Second})
+	if err == nil {
+		t.Fatal("dest 是预置符号链接时必须失败（不得跟随/覆盖）")
+	}
+	got, _ := os.ReadFile(victim)
+	if string(got) != "ORIGINAL" {
+		t.Fatalf("符号链接目标被写穿: %q", got)
+	}
+}

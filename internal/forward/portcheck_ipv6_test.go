@@ -51,3 +51,36 @@ func TestBuildArgsEmptyListenBindUnchanged(t *testing.T) {
 		[]string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
 			"-L", ":5432:127.0.0.1:5432", "prod-db"})
 }
+
+// H6：TargetHost 为 IPv6 字面量（裸地址或已带方括号）时也必须补方括号；
+// ListenBind 已带方括号时不得重复包裹。
+func TestBuildArgsIPv6TargetHostAndBracketedBind(t *testing.T) {
+	prefix := []string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes"}
+	c := base()
+	c.ListenBind = "[::1]"
+	c.TargetHost = "::1"
+	c.TargetPort = 80
+	expect(t, BuildArgs(c), append(append([]string{}, prefix...), "-L", "[::1]:5432:[::1]:80", "prod-db"))
+
+	c.Mode = "remote"
+	expect(t, BuildArgs(c), append(append([]string{}, prefix...), "-R", "[::1]:5432:[::1]:80", "prod-db"))
+
+	// 裸地址 bind + 裸地址 target（手工填写场景）。
+	c.Mode = "local"
+	c.ListenBind = "::1"
+	c.TargetHost = "2001:db8::1"
+	expect(t, BuildArgs(c), append(append([]string{}, prefix...), "-L", "[::1]:5432:[2001:db8::1]:80", "prod-db"))
+}
+
+// H6：CheckLocalPort 必须容忍带外层方括号的 bind（旧配置/手工输入形态）。
+func TestCheckLocalPortStripsBrackets(t *testing.T) {
+	ln, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("本机无 IPv6 回环，跳过: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	if !CheckLocalPort("[::1]", port) {
+		t.Fatalf("CheckLocalPort(\"[::1]\", %d) = false, want true", port)
+	}
+}

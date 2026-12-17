@@ -16,10 +16,11 @@ import {
 const backend = vi.hoisted(() => ({
   settings: {},
   saved: [],
+  onSave: null,
 }))
 vi.mock('../../wailsjs/go/main/App', () => ({
   GetSettings: async () => backend.settings,
-  SetSettings: async (payload) => { backend.saved.push(payload) },
+  SetSettings: async (payload) => { if (backend.onSave) await backend.onSave(payload); backend.saved.push(payload) },
   SyncWindowBackground: async () => {},
 }))
 
@@ -141,6 +142,42 @@ describe('settings store sftp_transport 往返', () => {
     const store = useSettingsStore()
     await store.load()
     expect(store.sftpTransport).toBe('batch')
+  })
+})
+
+describe('settings store 保存串行化', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    backend.settings = {}
+    backend.saved.length = 0
+    backend.onSave = null
+  })
+
+  it('并发 save() 串行执行，后一次在前一次完成后才发出，且最终落盘为最新值', async () => {
+    const s = useSettingsStore()
+    let release
+    const gates = []
+    backend.onSave = () => {
+      if (gates.length === 0) {
+        return new Promise((resolve) => { release = resolve; gates.push(true) })
+      }
+      return Promise.resolve()
+    }
+    s.theme = 'dark'
+    const p1 = s.save()
+    await Promise.resolve() // 让第一次 save 的 SetSettings 真正开始（进入 pending）
+    expect(backend.saved.length).toBe(0)
+    s.theme = 'light'
+    const p2 = s.save()
+    // 第一次未完成前，第二次不会发出 SetSettings
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(backend.saved.length).toBe(0)
+    release()
+    await Promise.all([p1, p2])
+    expect(backend.saved.length).toBe(2)
+    expect(backend.saved[0].theme).toBe('dark')
+    expect(backend.saved[1].theme).toBe('light')
   })
 })
 

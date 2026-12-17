@@ -21,6 +21,12 @@ type GateResult struct {
 
 // EvaluateDeleteGate 实现六重闸门：任一安全条件不满足即禁止删除；
 // 达到阈值则挂起等待用户在卡片上确认。
+//
+// 关于“远端本轮为空而上一轮非空”：必须区分两种完全不同的情况——
+//   - 根目录本身消失 / 扫描不完整（RootGone / !Complete）：疑似挂载点掉线，硬拒绝；
+//   - 根目录存在且被完整扫描、只是里面 0 个文件：合法删空，不能硬拒绝，否则"目录删到
+//     0 文件"永远删不掉最后一个文件且没有确认入口。完整空扫描走入下面的阈值臂：
+//     PendingCount == PrevCount ⇒ 必然 NeedsConfirm，由用户在卡片上确认后才执行。
 func EvaluateDeleteGate(in DeleteGateInput) GateResult {
 	deny := func(reason string) GateResult { return GateResult{Allowed: false, Reason: reason} }
 	switch {
@@ -32,8 +38,6 @@ func EvaluateDeleteGate(in DeleteGateInput) GateResult {
 		return deny("本轮扫描不完整（有目录未知或 watch 不完整），禁止删除")
 	case in.FirstRound:
 		return deny("启动/重连后的第一轮不执行删除")
-	case in.CountKnown && in.CurCount == 0 && in.PrevCount > 0:
-		return deny("远端本轮为空而上一轮非空，疑似挂载点掉线，禁止删除")
 	}
 	n := in.PendingCount
 	// 阈值对**小集合**同样生效：不要写成 n > max(10, prev*10%)。

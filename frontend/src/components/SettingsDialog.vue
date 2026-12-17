@@ -21,7 +21,7 @@ watch(() => props.visible, (v) => { if (v) { err.value = ''; loadAppInfo() } })
 // 注意：更新源是自由文本，**不得**放进这里 —— 逐键落盘会产生并发 save（无序号）丢输入；
 // 它由 UpdateSection 单独做 ~500ms 防抖，失焦/回车立即 flush（fix round 1 A）。
 watch(
-  () => [store.theme, store.fontScale, store.latinFont, store.cjkFont, store.autoStartOnLaunch, store.sftpTransport,
+  () => [store.theme, store.fontScale, store.latinFont, store.cjkFont, store.autoStartOnLaunch, store.autoReconnectDefault, store.sftpTransport,
     store.updateCheckAuto, store.updateCheckIntervalHours],
   async () => {
     if (!props.visible) return
@@ -83,6 +83,10 @@ watch(
           <label class="check">
             <input type="checkbox" v-model="store.autoStartOnLaunch" />
             <span>启动后自动连接转发通道</span>
+          </label>
+          <label class="check">
+            <input type="checkbox" v-model="store.autoReconnectDefault" />
+            <span>新建同步规则默认断线自动重连</span>
           </label>
         </section>
 

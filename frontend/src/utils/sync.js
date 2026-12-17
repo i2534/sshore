@@ -258,6 +258,9 @@ export function validateSyncRuleForm(form) {
   const remote = String(f.remote_path == null ? '' : f.remote_path).trim()
   if (!remote) return '远端路径不能为空'
   if (remote[0] !== '/' && remote[0] !== '~') return '远端路径必须是绝对路径或以 ~ 开头'
+  if (remote[0] === '~' && remote !== '~' && !remote.startsWith('~/')) {
+    return '远端路径只支持 ~ 或 ~/...（不支持 ~user）'
+  }
   if (!String(f.local_path == null ? '' : f.local_path).trim()) return '本地路径不能为空'
   const depth = Number(f.max_depth)
   if (!(depth === -1 || (depth >= 0 && depth <= 64))) return 'max_depth 必须是 -1 或 0..64'

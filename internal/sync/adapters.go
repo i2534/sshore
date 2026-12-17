@@ -15,6 +15,22 @@ func NewSftpAdapter(c *sftp.Ctrl) (Transferer, watch.ListManyFunc) {
 	return sftpTransfer{c: c}, sftpListMany{c: c}.ListMany
 }
 
+// SftpHome 把 sftp.Ctrl.Home 暴露成 sync.Deps 需要的 Home 函数，供 app.go 注入：
+//
+//	sync.Deps{..., Home: sync.SftpHome(a.sftp)}
+//
+// ~ / ~/... 规则在每次连接尝试开头经它解析远端 home，运行期使用解析后的绝对根；
+// 本函数不修改任何配置。
+func SftpHome(c *sftp.Ctrl) HomeFunc {
+	if c == nil {
+		return nil
+	}
+	return c.Home
+}
+
+// NewSftpHome 是 SftpHome 的别名，便于与 NewSftpAdapter 命名风格一致地接线。
+func NewSftpHome(c *sftp.Ctrl) HomeFunc { return SftpHome(c) }
+
 type sftpTransfer struct{ c *sftp.Ctrl }
 
 func (t sftpTransfer) Get(host, user, remote, local string) error {

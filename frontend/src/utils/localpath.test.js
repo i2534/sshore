@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { isWindowsPath, normalize, sepOf, isRoot, join, parentOf, splitPath, joinRel } from './localpath'
+import { isWindowsPath, normalize, sepOf, isRoot, join, parentOf, splitPath, joinRel, validateEntryName } from './localpath'
 
 describe('localpath · POSIX 回归（本地面板在 Linux/macOS 上的既有行为不能变）', () => {
   it('join / parentOf 维持原语义', () => {
@@ -57,5 +57,24 @@ describe('localpath · Windows', () => {
     expect(isRoot('\\\\srv\\share')).toBe(true)
     expect(parentOf('\\\\srv\\share')).toBe('\\\\srv\\share')
     expect(parentOf('\\\\srv\\share\\dir')).toBe('\\\\srv\\share')
+  })
+})
+
+describe('localpath · 单段条目名校验（重命名 / 新建）', () => {
+  it('合法名称返回空串', () => {
+    expect(validateEntryName('a.txt')).toBe('')
+    expect(validateEntryName('新建文件夹')).toBe('')
+    expect(validateEntryName('a..b')).toBe('')
+    expect(validateEntryName('.hidden')).toBe('')
+  })
+  it('拒绝空名/空白、.、.. 与任一路径分隔符', () => {
+    for (const bad of ['', '   ', '.', '..', 'a/b', 'a\\b', '../x', 'x\\..\\y']) {
+      expect(validateEntryName(bad), JSON.stringify(bad)).not.toBe('')
+    }
+  })
+  it('非字符串输入按非法处理', () => {
+    expect(validateEntryName(undefined)).not.toBe('')
+    expect(validateEntryName(null)).not.toBe('')
+    expect(validateEntryName(123)).not.toBe('')
   })
 })

@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { EventsOn, OnFileDrop, OnFileDropOff } from '../wailsjs/runtime/runtime'
 import { dispatchSystemDrop } from './utils/systemDrop'
-import { GetAppInfo } from '../wailsjs/go/main/App'
+import { GetAppInfo, GetConfigStatus } from '../wailsjs/go/main/App'
 import { useLogStore } from './stores/logs'
 import { useSettingsStore } from './stores/settings'
 import { useUpdateStore } from './stores/update'
@@ -11,6 +11,7 @@ import ForwardView from './views/ForwardView.vue'
 import SftpView from './views/SftpView.vue'
 import SyncView from './views/SyncView.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
+import ConfigStatusBanner from './components/ConfigStatusBanner.vue'
 
 const active = ref('forward')
 const settingsVisible = ref(false)
@@ -18,6 +19,19 @@ const logStore = useLogStore()
 const settingsStore = useSettingsStore()
 const updateStore = useUpdateStore()
 const fatal = ref('')
+// 配置只读/备份状态：启动后主动拉取（H5：损坏+备份失败时后端禁写，单靠启动 log 事件
+// 可能早于前端订阅而丢失）。只读警告是持久横幅，不随 fatal 关闭按钮消失。
+const configStatus = ref(null)
+
+async function loadConfigStatus() {
+  try {
+    const st = await GetConfigStatus()
+    configStatus.value = st || null
+  } catch (e) {
+    configStatus.value = null
+    console.error('[sshore] config status load failed:', e)
+  }
+}
 
 // 角标是否显示只由 store 派生值 badgeVisible 决定（available/ready）；
 // 文案复用 utils/update.js，与设置页「更新」区共用同一来源，不另造状态字符串。
@@ -53,6 +67,7 @@ onMounted(() => {
       document.title = info.version ? `${info.name} ${info.version}` : info.name
     })
     .catch(() => {})
+  loadConfigStatus()
   // 加载并应用用户设置（主题/字号/字体/启动自动连接）。失败不阻断界面，
   // 仅借全局错误通道提示，避免设置读取失败导致整个应用挂掉。
   settingsStore.load().catch((e) => {
@@ -89,6 +104,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <main class="workspace">
+      <ConfigStatusBanner :status="configStatus" />
       <div v-if="fatal" class="fatal">⚠ 界面错误: {{ fatal }} <button class="fatal-close" @click="dismissFatal">×</button></div>
       <KeepAlive>
         <ForwardView v-if="active === 'forward'" key="forward" />

@@ -115,8 +115,9 @@ func TestDownloadWindowsZipEndToEndUnderProductionPartName(t *testing.T) {
 		o.Doer = srv.Client()
 		o.Config = func() Settings { return Settings{Source: srv.URL} }
 	})
+	base := t.TempDir()
+	svc.tempBase = base
 
-	_ = os.Remove(partPath())
 	if _, err := svc.Check(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +151,7 @@ func TestDownloadWindowsZipEndToEndUnderProductionPartName(t *testing.T) {
 	if want := sha256Hex(body); m[filepath.Base(plan.Pending)] != want {
 		t.Fatalf("sidecar 哈希不符: got %q want %q", m[filepath.Base(plan.Pending)], want)
 	}
-	waitGone(t, partPath(), 3*time.Second)
+	waitDirEmpty(t, base, 3*time.Second)
 	if names := strings.Join(dirEntries(t, dir), ","); names != "sshore.exe,sshore.v0.7.0.exe,sshore.v0.7.0.exe.sha256" {
 		t.Fatalf("ExeDir 残留不符: %s", names)
 	}

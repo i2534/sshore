@@ -34,6 +34,8 @@ const settingsStore = useSettingsStore()
 const dialog = ref({ visible: false, title: '', message: '' })
 let dialogResolve = null
 function openConfirm(title, message) {
+  // 旧对话框未结算就再次打开时，先按取消结算旧 Promise，防止覆盖 resolver 造成悬挂。
+  if (dialogResolve) { const prev = dialogResolve; dialogResolve = null; prev(null) }
   return new Promise((resolve) => {
     dialog.value = { visible: true, title, message }
     dialogResolve = resolve
@@ -52,6 +54,9 @@ const conflicts = ref([])
 // V5：冲突列表请求序号（同 SftpView remoteSeq/localSeq 写法）。每次 openConflicts 自增，
 // 过期响应直接丢弃 —— 否则 A 的响应晚于 B 返回时会覆盖 B 的列表，而标题仍是 B，裁决发到错误规则。
 let conflictsSeq = 0
+// 裁决后的冲突重取也带序号：单条/批量在飞时用户可能已关闭对话框或切到别的规则，
+// 旧重取的迟到响应不得覆盖新规则列表。
+let refetchSeq = 0
 // FIX 1：裁决失败的原因必须显示在对话框内部（左侧 opError 被遮罩挡住），
 // 且批量在途时要防重复触发。
 const conflictsError = ref('')
@@ -120,13 +125,14 @@ async function remove(rule) {
 }
 
 function toggleLog(rule) {
-  logStore.filterSource = logStore.filterSource === rule.id ? '' : rule.id
+  logStore.toggleFilterSource('sync', rule.id)
 }
 
 async function openConflicts(rule) {
   opError.value = ''
   conflictsError.value = '' // FIX 1b：打开对话框时清空上一次的错误
   const seq = ++conflictsSeq // V5：本次请求序号，await 期间若又打开别的规则则作废
+  refetchSeq++ // 作废任何在途的旧重取
   try {
     conflictsFor.value = { id: rule.id, name: ruleLabel(rule) } // S6：与卡片同一回退顺序
     const list = (await SyncRuleConflicts(rule.id)) || []
@@ -138,39 +144,54 @@ async function openConflicts(rule) {
 
 // FIX 1c：无论裁决成功还是抛错（例如并发对账已把该路径解掉），末尾都要重取冲突列表，
 // 否则对话框会一直展示已解决的陈旧行，用户再点只会继续失败。
-async function refetchConflicts() {
+async function refetchConflicts(ruleId = conflictsFor.value.id) {
+  if (!ruleId) return
+  const seq = ++refetchSeq
   try {
-    conflicts.value = (await SyncRuleConflicts(conflictsFor.value.id)) || []
+    const list = (await SyncRuleConflicts(ruleId)) || []
+    if (seq !== refetchSeq) return // 已有更新的重取
+    if (conflictsFor.value.id !== ruleId) return // 已切到别的规则
+    conflicts.value = list
   } catch (e) {
-    conflictsError.value = dialogErrorText(e)
+    if (seq !== refetchSeq) return
+    if (conflictsFor.value.id === ruleId) conflictsError.value = dialogErrorText(e)
   }
 }
 
 async function resolveOne({ rel, action }) {
+  if (resolveBusy.value) return // 单条裁决同样 busy 防并发：一次只允许一条在飞
+  const ruleId = conflictsFor.value.id
+  resolveBusy.value = true
   conflictsError.value = '' // FIX 1b：每个裁决动作开始前清空错误
   try {
-    await ResolveSyncConflict(conflictsFor.value.id, rel, action)
+    await ResolveSyncConflict(ruleId, rel, action)
     await refresh()
   } catch (e) {
-    conflictsError.value = dialogErrorText(e)
+    if (conflictsFor.value.id === ruleId) conflictsError.value = dialogErrorText(e)
   } finally {
-    await refetchConflicts()
+    if (conflictsFor.value.id === ruleId) await refetchConflicts(ruleId)
+    resolveBusy.value = false
   }
 }
 
 async function resolveAll(action) {
   if (resolveBusy.value) return // FIX 1d：批量在途时拒绝再次触发
+  // 捕获 ruleId 与路径快照：循环里 await 期间用户可能关闭对话框或切到别的规则，
+  // 不能动态读 conflictsFor.value.id / conflicts.value，否则旧路径会打到新规则。
+  const ruleId = conflictsFor.value.id
+  const paths = conflicts.value.map((c) => c.rel_path)
   resolveBusy.value = true
   conflictsError.value = ''
   try {
-    for (const c of conflicts.value.slice()) {
-      await ResolveSyncConflict(conflictsFor.value.id, c.rel_path, action)
+    for (const rel of paths) {
+      if (!conflictsVisible.value || conflictsFor.value.id !== ruleId) break
+      await ResolveSyncConflict(ruleId, rel, action)
     }
     await refresh()
   } catch (e) {
-    conflictsError.value = dialogErrorText(e)
+    if (conflictsFor.value.id === ruleId) conflictsError.value = dialogErrorText(e)
   } finally {
-    await refetchConflicts()
+    if (conflictsFor.value.id === ruleId) await refetchConflicts(ruleId)
     resolveBusy.value = false
   }
 }
@@ -288,7 +309,7 @@ onUnmounted(() => { active = false; unsubscribe() })
       </form>
 
       <SyncCard v-for="r in rules" :key="r.id" :rule="r" :state="states[r.id]" :stats="statsOf(stats, r.id)"
-        @edit="openEdit" @remove="remove" @log="toggleLog" @conflicts="openConflicts"
+        log-scope="sync" @edit="openEdit" @remove="remove" @log="toggleLog" @conflicts="openConflicts"
         @confirmDeletes="confirmDeletes" @changed="refresh" />
 
       <p v-if="loadError" class="empty err">加载失败: {{ loadError }}</p>
@@ -299,7 +320,7 @@ onUnmounted(() => { active = false; unsubscribe() })
     <div class="panel ui-panel">
       <!-- S9：把规则传给 LogPanel，它的逐步 chips 才能显示规则名而不是 32 位 id；
            LogPanel 内部用 name || host 作 chip 文案。 -->
-      <LogPanel :tunnels="rules" :source-types="SOURCE_TYPES" />
+      <LogPanel :tunnels="rules" :source-types="SOURCE_TYPES" scope="sync" />
     </div>
 
     <SyncConflictsDialog :visible="conflictsVisible" :conflicts="conflicts"

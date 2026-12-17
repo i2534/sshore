@@ -51,7 +51,7 @@ describe('SFTP 启动恢复 / 落点决策 / 失效回落接线', () => {
   it('loadRemote 的 catch 不外泄 rejection（F1：openRemote/工具栏刷新都不接住它）', () => {
     const fn = src.match(/async function loadRemote\(\)[\s\S]*?\n\}/)[0]
     const tail = fn.slice(fn.lastIndexOf('catch (e) {'))
-    expect(tail).toMatch(/remoteOpFailed\(e\)/)
+    expect(tail).toMatch(/remoteOpFailed\(e(?:,\s*h)?\)/)
     // 中间态（T13 未落地 remoteOpFailed）与 T13 落地后都必须把 rejection 终结在链内
     expect(tail).toMatch(/\.catch\(err\)/)
   })
@@ -118,6 +118,6 @@ describe('SFTP 启动恢复 / 落点决策 / 失效回落接线', () => {
   it('取列表函数抽取：loadRemote/loadLocal 包装会抛错的 fetch*', () => {
     expect(src).toContain('async function fetchRemote(')
     expect(src).toContain('async function fetchLocal(')
-    expect(src).toMatch(/async function loadRemote\(\)[\s\S]{0,200}fetchRemote\(/)
+    expect(src).toMatch(/async function loadRemote\(\)[\s\S]{0,500}fetchRemote\(/)
   })
 })

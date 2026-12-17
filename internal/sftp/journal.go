@@ -142,11 +142,13 @@ func (j *swapJournal) Begin(host, user, target, bak, part string) error {
 	return j.store(out)
 }
 
-// Done 在 part → target 已完成后移除该项。目标项不存在时幂等成功。
-// 必须传登记时用的同一 (host,user)：Done 只删该用户在该主机上的这条 target，**绝不**误删
-// 同一主机其它用户（或另一台主机）上同名 target 的条目 —— 这是 F1/D2 去重键的另一半，
-// 键与删必须严格同构，否则 Begin 保留的条目会被一次 Done 顺手抹掉。
-func (j *swapJournal) Done(host, user, target string) error {
+// Done 在 part → target 已完成后移除该项。目标条目不存在时幂等成功。
+// 必须传登记时用的同一完整身份 (host,user,target,bak,part)：Done 只删「这一条」条目，
+// 绝不误删同一主机其它用户/其它主机上的同名 target，也绝不误删**同键的新上传条目** ——
+// 恢复旧条目 E1 的同时可能已有新上传 Begin 了同 (host,user,target) 的 E2（bak/part 不同），
+// 若只按 (host,user,target) 删除，旧恢复的 Done 会把 E2 的 intent 清掉，使 E2 后续提交
+// 失去 journal 保护。M3 修复后键与删严格同构（host/user/target/bak/part 全等）。
+func (j *swapJournal) Done(host, user, target, bak, part string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	entries, err := j.load()
@@ -155,7 +157,7 @@ func (j *swapJournal) Done(host, user, target string) error {
 	}
 	out := entries[:0]
 	for _, e := range entries {
-		if e.Host != host || e.User != user || e.Target != target {
+		if e.Host != host || e.User != user || e.Target != target || e.Bak != bak || e.Part != part {
 			out = append(out, e)
 		}
 	}

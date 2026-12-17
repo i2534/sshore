@@ -13,7 +13,12 @@ e2e/winprobe/winprobe.exe
 .codegraph
 .omo
 .superpowers
+.audit/
 frontend/package.json.md5
+
+# build 输出（build/bin 已忽略；保留 pkg/dist 不入库）
+build/pkg
+build/dist
 
 # 真机验收的临时夹具（大文件，禁止入库）
 b-fixtures/

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	gosruntime "runtime"
+	"strings"
 	stdsync "sync"
 	"time"
 
@@ -35,6 +38,18 @@ type App struct {
 	cfgPath string
 	sync    *sync.Ctrl
 
+	// saveMu 串行化 saveConfig 的「取快照 + 编码 + 写临时文件 + rename」。
+	// 仅靠 cfgMu 取快照保证不了落盘顺序：两个并发保存各自取快照后锁外写盘，
+	// 先取的旧快照可能后 rename 覆盖新快照（M1 丢更新）。saveMu 必须覆盖整个
+	// 落盘过程，且快照也在 saveMu 内取，才能保证最后一次落盘看到最新内存态。
+	saveMu stdsync.Mutex
+
+	// 配置加载状态（H5）：由 cfgMu 保护。cfgReadOnly 一旦置真，本次进程生命周期内
+	// 所有 saveConfig 一律拒绝，绝不覆盖无法读取/解析的原始配置文件。
+	cfgReadOnly   bool
+	cfgBackupPath string
+	cfgBackupOK   bool
+
 	// cfgMu 保护 cfg.App、cfg.SftpUI、locations 与 Tunnels/Syncs。
 	//
 	// cfg.App：更新服务 goroutine（Config/Save 回调）读、Wails 调用线程
@@ -54,8 +69,8 @@ type App struct {
 	// 是真的数据竞争（-race 可复现），裸 `&config.AppConfig{}` 上还是 nil map panic。
 	//
 	// Tunnels/Syncs 同一规约（A1）：CreateTunnel / UpdateTunnel / DeleteTunnel /
-	// CreateSyncRule / UpdateSyncRule / DeleteSyncRule 与内部 updateTunnel /
-	// updateSyncRule 在写锁内**只构造新 slice**（copy 后 append/替换/删除，整字段
+	// CreateSyncRule / UpdateSyncRule / DeleteSyncRule 与内部 setTunnelEnabled /
+	// setSyncRuleEnabled 在写锁内**只构造新 slice**（copy 后 append/替换/删除，整字段
 	// 赋值），锁内绝不做 IO、绝不调 forward/sync 控制器的 Start/Stop（进程操作可能
 	// 阻塞）；Stop 与 saveConfig 一律在解锁之后。读点（ListTunnels / ListSyncRules /
 	// findTunnel / findSyncRule / AutoStartEnabled / OnShutdown / ResolveSyncConflict）
@@ -67,7 +82,10 @@ type App struct {
 	// 表现是测试 hang 到 timeout，而不是报错。
 	cfgMu stdsync.RWMutex
 
-	// H2: startup 早于 Init 注入 emit，加载错误先记录于此，Init 时补发事件
+	// H2: startup 早于 Init 注入 emit，加载错误先记录于此，Init 时补发事件。
+	// emitMu 保护 emit：startup 在 Init 之前就启动了 updater goroutine（它会调
+	// logUpdate → 读 emit），而 Init 才写 emit —— 无同步就是数据竞争（M7）。
+	emitMu     stdsync.RWMutex
 	emit       func(forward.Event)
 	cfgLoadErr error
 
@@ -114,40 +132,127 @@ func NewApp() *App {
 	return &App{}
 }
 
-// loadOrBackupConfig loads the config; on parse failure it first backs up the
-// original file to <path>.bak-<unix-ts> (byte-for-byte), then returns a usable
-// empty config plus the error, so a later saveConfig can never overwrite the
-// user's corrupt-but-recoverable file without a backup in place (H2).
-func (a *App) loadOrBackupConfig(path string) (*config.AppConfig, error) {
+// ErrConfigReadOnly 表示配置处于只读降级状态：原配置无法读取或解析，为保护原文件，
+// 本次进程内拒绝一切落盘（H5）。
+var ErrConfigReadOnly = errors.New("配置处于只读降级状态，为保护原配置文件已禁止写入")
+
+// ConfigStatus 是配置加载状态的前端契约（GetConfigStatus）。
+type ConfigStatus struct {
+	ReadOnly   bool   `json:"read_only"`
+	Error      string `json:"error"`
+	ConfigPath string `json:"config_path"`
+	BackupPath string `json:"backup_path"`
+	BackupOK   bool   `json:"backup_ok"`
+}
+
+// configLoadResult 是 loadOrBackupConfig 的结构化结果：调用方据此决定是否降级只读、
+// 是否把错误补发给前端、以及备份文件位置（H5）。
+type configLoadResult struct {
+	ReadOnly   bool
+	Err        error
+	BackupPath string
+	BackupOK   bool
+}
+
+// loadOrBackupConfig loads the config. 任何 LoadConfig 失败（文件存在但不可读/解析失败）
+// 都进入只读降级；只有 os.ErrNotExist 保持原语义（首次运行时按默认配置启动）。
+// 解析失败时先尝试把原文件字节级备份到 <path>.bak-<unix-ts>[-n]（O_EXCL 唯一、0600、
+// 写后回读校验）；无论备份成功与否，原文件都不会被自动覆盖或改写（H5）。
+func (a *App) loadOrBackupConfig(path string) (*config.AppConfig, configLoadResult) {
 	cfg, err := config.LoadConfig(path)
 	if err == nil {
-		return cfg, nil
+		return cfg, configLoadResult{}
 	}
-	if data, rerr := os.ReadFile(path); rerr == nil {
-		bak := fmt.Sprintf("%s.bak-%d", path, time.Now().Unix())
-		werr := os.WriteFile(bak, data, 0600)
-		if werr == nil {
-			return config.DefaultAppConfig(), fmt.Errorf("配置文件 %s 解析失败，已备份到 %s，本次以空配置启动: %w", path, bak, err)
+	if errors.Is(err, fs.ErrNotExist) {
+		// 配置缺失不是失败：保持原有「默认配置 + 正常迁移/落盘」行为。
+		return config.DefaultAppConfig(), configLoadResult{}
+	}
+	res := configLoadResult{ReadOnly: true, Err: err}
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		// 不可读：没有内容可备份，但仍必须只读降级，绝不落盘覆盖原文件。
+		res.Err = fmt.Errorf("配置文件 %s 无法读取或解析（%v），本次以只读方式启动（不会覆盖原文件）: %w", path, rerr, err)
+		return config.DefaultAppConfig(), res
+	}
+	bak, berr := writeConfigBackup(path, data)
+	if berr != nil {
+		res.Err = fmt.Errorf("配置文件 %s 解析失败且备份失败（%v），本次以只读方式启动（不会覆盖原文件）: %w", path, berr, err)
+		return config.DefaultAppConfig(), res
+	}
+	res.BackupPath = bak
+	res.BackupOK = true
+	res.Err = fmt.Errorf("配置文件 %s 解析失败，已备份到 %s，本次以只读方式启动（不会覆盖原文件）: %w", path, bak, err)
+	return config.DefaultAppConfig(), res
+}
+
+// writeConfigBackup 是备份写入的包级注入点（单测可替换以模拟备份失败，不依赖 chmod）。
+var writeConfigBackup = writeConfigBackupUnique
+
+// writeConfigBackupUnique 以 O_EXCL + 唯一后缀写 0600 备份；写后回读逐字节校验，
+// 并尽力 fsync 文件与父目录。失败时清理本次半成品，绝不触碰原文件。
+func writeConfigBackupUnique(path string, data []byte) (string, error) {
+	base := fmt.Sprintf("%s.bak-%d", path, time.Now().Unix())
+	var lastErr error
+	for i := 0; i < 1000; i++ {
+		cand := base
+		if i > 0 {
+			cand = fmt.Sprintf("%s-%d", base, i)
 		}
-		return config.DefaultAppConfig(), fmt.Errorf("配置文件 %s 解析失败且备份失败（%v），本次以空配置启动: %w", path, werr, err)
+		f, err := os.OpenFile(cand, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				lastErr = err
+				continue
+			}
+			return "", err
+		}
+		if _, werr := f.Write(data); werr != nil {
+			_ = f.Close()
+			_ = os.Remove(cand)
+			return "", werr
+		}
+		_ = f.Sync() // 尽量 fsync；即使平台不支持也不影响下面的写后校验
+		if cerr := f.Close(); cerr != nil {
+			_ = os.Remove(cand)
+			return "", cerr
+		}
+		got, rerr := os.ReadFile(cand)
+		if rerr != nil {
+			_ = os.Remove(cand)
+			return "", rerr
+		}
+		if !bytes.Equal(got, data) {
+			_ = os.Remove(cand)
+			return "", errors.New("备份文件写后校验不一致")
+		}
+		if d, derr := os.Open(filepath.Dir(cand)); derr == nil {
+			_ = d.Sync()
+			_ = d.Close()
+		}
+		return cand, nil
 	}
-	// 文件不存在或不可读：没有内容可备份
-	return config.DefaultAppConfig(), err
+	return "", fmt.Errorf("无法生成唯一备份文件名: %w", lastErr)
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	p, _ := config.DefaultConfigPath()
-	a.cfgPath = p
-	cfg, err := a.loadOrBackupConfig(p)
+	cfg, loadRes := a.loadOrBackupConfig(p)
+	a.cfgMu.Lock()
 	a.cfg = cfg
-	if err != nil {
-		a.cfgLoadErr = err
-	}
+	a.cfgPath = p
+	a.cfgReadOnly = loadRes.ReadOnly
+	a.cfgLoadErr = loadRes.Err
+	a.cfgBackupPath = loadRes.BackupPath
+	a.cfgBackupOK = loadRes.BackupOK
+	readOnly := loadRes.ReadOnly
+	a.cfgMu.Unlock()
 	// 迁移落盘放在 startup 而不是 LoadConfig：读函数不写盘（且文件不存在时
 	// LoadConfig 会提前 return，迁移根本不会被触发）。internal/config 没有 dirty
 	// 机制，所以这里显式保存一次；MigrateLegacyRecents 幂等，后续启动是 no-op。
-	if config.MigrateLegacyRecents(cfg) {
+	// 只读降级时只做内存迁移，绝不写盘（H5）。
+	migrated := config.MigrateLegacyRecents(cfg)
+	if migrated && !readOnly {
 		_ = config.SaveConfig(p, cfg)
 	}
 	// 预设文件只在"不存在"时生成一次；之后永不改写（用户的注释/顺序必须永久保留）。
@@ -157,8 +262,11 @@ func (a *App) startup(ctx context.Context) {
 	if perr != nil {
 		a.presetsErr = perr
 	} else if _, statErr := os.Stat(pp); errors.Is(statErr, os.ErrNotExist) {
-		if werr := config.SavePresets(pp, config.PresetsTemplate(toConfigPresets(preset.Defaults()))); werr != nil {
-			a.presetsErr = fmt.Errorf("生成默认预设文件 %s 失败: %w", pp, werr)
+		// 只读降级时跳过默认预设生成写盘（H5：降级态不产生任何配置目录写入）。
+		if !readOnly {
+			if werr := config.SavePresets(pp, config.PresetsTemplate(toConfigPresets(preset.Defaults()))); werr != nil {
+				a.presetsErr = fmt.Errorf("生成默认预设文件 %s 失败: %w", pp, werr)
+			}
 		}
 	} else if _, lerr := config.LoadPresets(pp); lerr != nil {
 		// 坏文件：只记录、只降级，绝不覆盖用户文件
@@ -229,12 +337,18 @@ func (a *App) startup(ctx context.Context) {
 // 只在 startup 同步调用一次，之后交给后台清理，避免后台 goroutine 读 a.cfg 与
 // 用户改设置（setAppSettings/saveConfig）构成数据竞争。
 func (a *App) localRecentPaths() []string {
-	if a.cfg == nil {
+	a.cfgMu.RLock()
+	cfg := a.cfg
+	if cfg == nil {
+		a.cfgMu.RUnlock()
 		return nil
 	}
+	locals := make([]config.RecentLocal, len(cfg.LocalRecent))
+	copy(locals, cfg.LocalRecent)
+	a.cfgMu.RUnlock()
 	seen := map[string]bool{}
-	roots := make([]string, 0, len(a.cfg.LocalRecent))
-	for _, r := range a.cfg.LocalRecent {
+	roots := make([]string, 0, len(locals))
+	for _, r := range locals {
 		if r.Path == "" || seen[r.Path] {
 			continue
 		}
@@ -275,7 +389,7 @@ var recoverSwapsAtStartup = func(c *sftp.Ctrl) (int, error) { return c.RecoverSw
 // Init wires controllers. emit forwards subsystem events to the frontend.
 // forward needs a Spawner (long-lived ssh -N); sftp needs a blocking Runner (one-shot ops).
 func (a *App) Init(emit func(forward.Event)) {
-	a.emit = emit
+	a.setEmit(emit)
 	a.forward = forward.NewCtrl(osutil.NewSpawner(), emit, nil)
 	// 选择器懒解析配置（Task 5）：app_test 直接构造时 a.cfg 可能为 nil，
 	// 闭包必须回退内置默认而不是 panic（三审 R11）。
@@ -295,33 +409,56 @@ func (a *App) Init(emit func(forward.Event)) {
 		Runner:   osutil.NewCtxRunner(),
 		Transfer: transfer,
 		ListMany: lister,
+		// M5：~ / ~/... 规则在每次连接尝试开头经 sftp.Ctrl.Home 解析为远端绝对根，
+		// 不改配置；未注入 Home 时这类规则会进 error。
+		Home:     sync.SftpHome(a.sftp),
 		Emit:     emit,
 		StateDir: stateDir(),
 	})
+	a.cfgMu.Lock()
 	if a.cfg == nil {
 		a.cfg = &config.AppConfig{}
 	}
+	loadErr := a.cfgLoadErr
+	a.cfgMu.Unlock()
 	// H2: startup 阶段发现的配置损坏延迟到这里发事件（此时 emit 已可用）。
 	// 注意：前端订阅 log 事件可能更晚，该事件属尽力而为；可靠的用户可见保障
 	// 是 .bak 备份文件 + 空配置，错误详情同时保留在 cfgLoadErr 中。
-	if a.cfgLoadErr != nil && a.emit != nil {
-		a.emit(forward.Event{
+	if loadErr != nil {
+		a.emitEvent(forward.Event{
 			SourceType: "system",
 			SourceID:   "app",
 			TS:         time.Now().Format(time.RFC3339),
 			Level:      "error",
-			Message:    a.cfgLoadErr.Error(),
+			Message:    loadErr.Error(),
 		})
 	}
 	// 预设文件的问题同样补发（坏文件只降级不覆盖，用户需要看到原因）
-	if a.presetsErr != nil && a.emit != nil {
-		a.emit(forward.Event{
+	if a.presetsErr != nil {
+		a.emitEvent(forward.Event{
 			SourceType: "system",
 			SourceID:   "app",
 			TS:         time.Now().Format(time.RFC3339),
 			Level:      "error",
 			Message:    a.presetsErr.Error(),
 		})
+	}
+}
+
+// setEmit 注入事件出口；与 emitEvent / logf / logUpdate 的读取用 emitMu 同步（M7）。
+func (a *App) setEmit(emit func(forward.Event)) {
+	a.emitMu.Lock()
+	a.emit = emit
+	a.emitMu.Unlock()
+}
+
+// emitEvent 在锁下取当前 emit 回调后在锁外调用，避免回调反向调用 App 时与 emitMu 互锁。
+func (a *App) emitEvent(e forward.Event) {
+	a.emitMu.RLock()
+	fn := a.emit
+	a.emitMu.RUnlock()
+	if fn != nil {
+		fn(e)
 	}
 }
 
@@ -537,6 +674,9 @@ func (a *App) updateSettings() update.Settings {
 // 前端快照全量回写绝不能把它清掉（Task 10 裁定 5）。加锁改字段、解锁后落盘，
 // 避免在持锁期间做磁盘 IO。
 func (a *App) saveUpdateSettings(s update.Settings) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	a.cfgMu.Lock()
 	if a.cfg == nil {
 		a.cfg = config.DefaultAppConfig()
@@ -548,10 +688,7 @@ func (a *App) saveUpdateSettings(s update.Settings) error {
 
 // logUpdate 把更新服务的诊断信息（门卫原因 / 限流 / 自动检查失败）转发到前端日志面板。
 func (a *App) logUpdate(msg string) {
-	if a.emit == nil {
-		return
-	}
-	a.emit(forward.Event{
+	a.emitEvent(forward.Event{
 		SourceType: "system",
 		SourceID:   "update",
 		TS:         time.Now().Format(time.RFC3339),
@@ -593,11 +730,14 @@ func (a *App) GetSettings() config.AppSettings {
 // SetSettings validates and persists app settings. Invalid theme falls back to
 // "system"; fontScale is clamped by AppSettings.Normalize().
 func (a *App) SetSettings(s config.AppSettings) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	s.Normalize()
 	if s.Theme != "dark" && s.Theme != "light" {
 		s.Theme = "system"
 	}
-	a.setAppSettings(s)
+	a.mergeFrontendSettings(s)
 	// 落盘在锁外：避免在持锁期间做磁盘 IO。
 	if err := a.saveConfig(); err != nil {
 		return err
@@ -607,6 +747,50 @@ func (a *App) SetSettings(s config.AppSettings) error {
 		a.updater.Reconfigure()
 	}
 	return nil
+}
+
+// mergeFrontendSettings 用前端提交的设置更新 a.cfg.App，但保留后端归属字段
+// UpdateSkippedVersion（只能由 update 服务经 saveUpdateSettings 修改）。整结构覆盖
+// 会让前端旧快照把刚跳过的版本清掉（M1）。
+func (a *App) mergeFrontendSettings(s config.AppSettings) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if a.cfg == nil {
+		a.cfg = &config.AppConfig{}
+	}
+	s.UpdateSkippedVersion = a.cfg.App.UpdateSkippedVersion
+	a.cfg.App = s
+}
+
+// GetConfigStatus 返回配置加载状态（H5）：前端在挂载后拉取，以只读持久提示替代
+// 早于订阅丢失的 Init 日志事件。字段名是前后端契约。
+func (a *App) GetConfigStatus() ConfigStatus {
+	a.cfgMu.RLock()
+	st := ConfigStatus{
+		ReadOnly:   a.cfgReadOnly,
+		ConfigPath: a.cfgPath,
+		BackupPath: a.cfgBackupPath,
+		BackupOK:   a.cfgBackupOK,
+	}
+	if a.cfgLoadErr != nil {
+		st.Error = a.cfgLoadErr.Error()
+	}
+	a.cfgMu.RUnlock()
+	if st.ConfigPath == "" {
+		if p, err := config.DefaultConfigPath(); err == nil {
+			st.ConfigPath = p
+		}
+	}
+	return st
+}
+
+// configReadOnly 在读锁下返回当前进程是否处于只读降级状态。所有会改动配置的绑定
+// 在入口先调用它：只读降级下不仅不落盘，也不产生内存态变更与进程/状态文件副作用。
+func (a *App) configReadOnly() bool {
+	a.cfgMu.RLock()
+	ro := a.cfgReadOnly
+	a.cfgMu.RUnlock()
+	return ro
 }
 
 // GetSftpUI 返回 SFTP 视图状态（最后路径 + 双侧排序），非法值已归一：排序键只认
@@ -645,6 +829,9 @@ func (a *App) GetSftpUI() config.SftpUIState {
 // saveSnapshot() 必须先 GetSftpUI 读回、只覆盖 sort 四字段再整结构写回（§6.3.3）；
 // 由 TestSaveSftpUIWholeStructOverwriteIsPinned 固化，改动此处须同步改前端契约。
 func (a *App) SaveSftpUI(s config.SftpUIState) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	s.Normalize()
 	a.cfgMu.Lock()
 	if a.cfg == nil {
@@ -683,6 +870,9 @@ func (a *App) TunnelStates() map[string]string {
 }
 
 func (a *App) CreateTunnel(t config.Tunnel) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	if err := forward.ValidateTunnel(t); err != nil {
 		return err
 	}
@@ -713,6 +903,9 @@ func (a *App) CreateTunnel(t config.Tunnel) error {
 // UpdateTunnel replaces an existing tunnel (matched by ID) with updated fields.
 // If the tunnel is running, it is stopped first because the config changed.
 func (a *App) UpdateTunnel(t config.Tunnel) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	fc, ferr := a.forwardCtrl()
 	if ferr != nil {
 		return ferr
@@ -742,9 +935,9 @@ func (a *App) UpdateTunnel(t config.Tunnel) error {
 		return err
 	}
 	wasEnabled := a.cfg.Tunnels[idx].Enabled
-	if wasEnabled {
-		t.Enabled = false
-	}
+	// 编辑即停用：运行中的隧道会先被停止；即使前端快照里带着旧的 Enabled=true
+	// （或并发 Stop 刚把它置 false），也绝不把 Enabled=true 写回成"配置说在跑但进程已停"。
+	t.Enabled = false
 	// A1: 拷旧数组后替换，整字段赋值；锁内无 IO。
 	nt := make([]config.Tunnel, len(a.cfg.Tunnels))
 	copy(nt, a.cfg.Tunnels)
@@ -760,6 +953,9 @@ func (a *App) UpdateTunnel(t config.Tunnel) error {
 
 // DeleteTunnel removes a tunnel (matched by ID), stopping it if running.
 func (a *App) DeleteTunnel(id string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	fc, ferr := a.forwardCtrl()
 	if ferr != nil {
 		return ferr
@@ -788,7 +984,11 @@ func (a *App) DeleteTunnel(id string) error {
 	nt = append(nt, a.cfg.Tunnels[idx+1:]...)
 	a.cfg.Tunnels = nt
 	a.cfgMu.Unlock()
-	if wasEnabled {
+	// 删除时除了"配置标记在运行"的情况，还要按引擎实际状态再核一次：并发的
+	// StartTunnel 可能已占位/spawn 但尚未把 Enabled 写回配置，此时同样必须 Stop，
+	// 不能把活进程留成孤儿（即使 StartTunnel 的 post-start 复检也会兜底）。
+	st := fc.State(id)
+	if wasEnabled || st == forward.StateConnecting || st == forward.StateConnected || st == forward.StateReconnecting {
 		_ = fc.Stop(id)
 	}
 	return a.saveConfig()
@@ -814,6 +1014,9 @@ func (a *App) ImportCommand(cmd string) ([]config.Tunnel, error) {
 }
 
 func (a *App) StartTunnel(id string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	fc, ferr := a.forwardCtrl()
 	if ferr != nil {
 		return ferr
@@ -825,12 +1028,20 @@ func (a *App) StartTunnel(id string) error {
 	if err := fc.Start(t); err != nil {
 		return err
 	}
-	t.Enabled = true
-	a.updateTunnel(t)
+	// H7：只按 ID 定点更新 Enabled，绝不用启动前读到的旧结构体整条覆盖
+	// （否则会抹掉并发的 UpdateTunnel 新字段）。若规则已被并发删除，则立刻
+	// 停掉刚启动的进程并返回错误，避免"配置里没有但进程在跑"的孤儿。
+	if !a.setTunnelEnabled(id, true) {
+		_ = fc.Stop(id)
+		return errors.New("tunnel not found")
+	}
 	return a.saveConfig()
 }
 
 func (a *App) StopTunnel(id string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	fc, ferr := a.forwardCtrl()
 	if ferr != nil {
 		return ferr
@@ -838,9 +1049,7 @@ func (a *App) StopTunnel(id string) error {
 	if err := fc.Stop(id); err != nil {
 		return err
 	}
-	if t, ok := a.findTunnel(id); ok {
-		t.Enabled = false
-		a.updateTunnel(t)
+	if a.setTunnelEnabled(id, false) {
 		return a.saveConfig()
 	}
 	return nil
@@ -861,33 +1070,67 @@ func (a *App) snapshotConfig() *config.AppConfig {
 }
 
 func (a *App) saveConfig() error {
-	if a.cfgPath == "" {
-		p, err := config.DefaultConfigPath()
+	// M1：saveMu 覆盖「快照 + 编码 + 写盘 rename」全过程；快照也在锁内取，
+	// 保证并发保存时磁盘最终态一定是最后一次稳定内存态，旧快照不可能后写覆盖新快照。
+	// 锁序固定为 saveMu → cfgMu（其它路径不得在持有 cfgMu 时调 saveConfig）。
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	a.cfgMu.RLock()
+	readOnly := a.cfgReadOnly
+	p := a.cfgPath
+	a.cfgMu.RUnlock()
+	if readOnly {
+		return ErrConfigReadOnly
+	}
+	if p == "" {
+		dp, err := config.DefaultConfigPath()
 		if err != nil {
 			return err
 		}
-		a.cfgPath = p
+		p = dp
+		a.cfgMu.Lock()
+		if a.cfgPath == "" {
+			a.cfgPath = p
+		}
+		a.cfgMu.Unlock()
 	}
 	// 先在读锁下取快照，再用副本落盘：避免与 setAppSettings/saveUpdateSettings
 	// 的整结构写并发读写 a.cfg（Task 11 fix round 2）。锁内不做 IO。
-	return config.SaveConfig(a.cfgPath, a.snapshotConfig())
+	snap := a.snapshotConfig()
+	if snap == nil {
+		return errors.New("配置尚未加载，无法保存")
+	}
+	return saveConfigToDisk(p, snap)
 }
 
-func (a *App) updateTunnel(u config.Tunnel) {
+// saveConfigToDisk 是落盘调用的包级注入点：生产恒为 config.SaveConfig；单测用它
+// 制造"首个保存已取快照但尚未写完"的窗口，确定性地验证 saveMu 串行化（M1）。
+var saveConfigToDisk = config.SaveConfig
+
+// setTunnelEnabled 按 ID 定点更新 Enabled（H7），返回是否命中。写锁内只构造新切片，
+// 不做 IO；未命中（并发删除）返回 false 且不改动任何条目。
+func (a *App) setTunnelEnabled(id string, enabled bool) bool {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
 	if a.cfg == nil {
-		return
+		return false
 	}
-	// A1: 拷旧数组后替换匹配项，整字段赋值；落盘由调用方在解锁后负责。
-	nt := make([]config.Tunnel, len(a.cfg.Tunnels))
-	copy(nt, a.cfg.Tunnels)
-	for i := range nt {
-		if nt[i].ID == u.ID {
-			nt[i] = u
+	idx := -1
+	for i := range a.cfg.Tunnels {
+		if a.cfg.Tunnels[i].ID == id {
+			idx = i
+			break
 		}
 	}
+	if idx < 0 {
+		return false
+	}
+	// A1: 拷旧数组后仅改匹配项 Enabled，整字段赋值；落盘由调用方在解锁后负责。
+	nt := make([]config.Tunnel, len(a.cfg.Tunnels))
+	copy(nt, a.cfg.Tunnels)
+	nt[idx].Enabled = enabled
 	a.cfg.Tunnels = nt
+	return true
 }
 
 // AutoStartEnabled starts all tunnels that were enabled at last run.
@@ -908,15 +1151,13 @@ func (a *App) AutoStartEnabled() error {
 			}
 			if err := a.forward.Start(t); err != nil {
 				msg := fmt.Sprintf("自动启动隧道 %s 失败: %v", t.ID, err)
-				if a.emit != nil {
-					a.emit(forward.Event{
-						SourceType: "tunnel",
-						SourceID:   t.ID,
-						TS:         time.Now().Format(time.RFC3339),
-						Level:      "error",
-						Message:    msg,
-					})
-				}
+				a.emitEvent(forward.Event{
+					SourceType: "tunnel",
+					SourceID:   t.ID,
+					TS:         time.Now().Format(time.RFC3339),
+					Level:      "error",
+					Message:    msg,
+				})
 				errs = append(errs, errors.New(msg))
 			}
 		}
@@ -928,10 +1169,8 @@ func (a *App) AutoStartEnabled() error {
 			}
 			if err := a.sync.Start(rule); err != nil {
 				msg := fmt.Sprintf("自动启动同步规则 %s 失败: %v", rule.ID, err)
-				if a.emit != nil {
-					a.emit(forward.Event{SourceType: "sync", SourceID: rule.ID,
-						TS: time.Now().Format(time.RFC3339), Level: "error", Message: msg})
-				}
+				a.emitEvent(forward.Event{SourceType: "sync", SourceID: rule.ID,
+					TS: time.Now().Format(time.RFC3339), Level: "error", Message: msg})
 				errs = append(errs, errors.New(msg))
 			}
 		}
@@ -964,9 +1203,22 @@ func (a *App) sftpCtrl() (*sftp.Ctrl, error) {
 	return a.sftp, nil
 }
 
+// validateSFTPHost 是 SFTP 绑定入口的统一 host 校验（新发现 #7）：禁止 "-" 开头等
+// 会被 ssh/sftp 当成选项的 alias，与 forward.ValidateTunnel / sync.ValidateSyncRule
+// 共用同一条白名单规则。
+func validateSFTPHost(host string) error {
+	if !forward.ValidateHost(host) {
+		return fmt.Errorf("主机名不合法: %q（只允许字母、数字、点、下划线和连字符，且不得以 - 开头）", host)
+	}
+	return nil
+}
+
 func (a *App) SftpList(host, user, path string) ([]sftp.Item, error) {
 	c, err := a.sftpCtrl()
 	if err != nil {
+		return nil, err
+	}
+	if err := validateSFTPHost(host); err != nil {
 		return nil, err
 	}
 	return c.List(host, user, path)
@@ -1020,6 +1272,9 @@ func (a *App) SftpGet(id, host, user, remote, local string, resume bool, partPat
 	if err != nil {
 		return err
 	}
+	if err := validateSFTPHost(host); err != nil {
+		return err
+	}
 	if err := c.TransferGet(sftp.TransferRequest{ID: id, Host: host, User: user, Remote: remote, Local: local, Resume: resume, PartPath: partPath, Atomic: a.sftpAtomic()}, a.emitProgress); err != nil {
 		return err
 	}
@@ -1031,6 +1286,9 @@ func (a *App) SftpGet(id, host, user, remote, local string, resume bool, partPat
 func (a *App) SftpGetDir(id, host, user, remote, local string, resume bool, partPath string) error {
 	c, err := a.sftpCtrl()
 	if err != nil {
+		return err
+	}
+	if err := validateSFTPHost(host); err != nil {
 		return err
 	}
 	if err := c.TransferGetTree(sftp.TransferRequest{ID: id, Host: host, User: user, Remote: remote, Local: local, Resume: resume, PartPath: partPath, Atomic: a.sftpAtomic()}, a.emitProgress); err != nil {
@@ -1046,6 +1304,9 @@ func (a *App) SftpPut(id, host, user, local, remote string, resume bool, partPat
 	if err != nil {
 		return err
 	}
+	if err := validateSFTPHost(host); err != nil {
+		return err
+	}
 	if err := c.TransferPut(sftp.TransferRequest{ID: id, Host: host, User: user, Remote: remote, Local: local, Resume: resume, PartPath: partPath, Atomic: a.sftpAtomic()}, a.emitProgress); err != nil {
 		return err
 	}
@@ -1057,6 +1318,9 @@ func (a *App) SftpRemove(host, user, path string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateSFTPHost(host); err != nil {
+		return err
+	}
 	return c.Remove(host, user, path)
 }
 func (a *App) SftpMkdir(host, user, path string) error {
@@ -1064,11 +1328,17 @@ func (a *App) SftpMkdir(host, user, path string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateSFTPHost(host); err != nil {
+		return err
+	}
 	return c.Mkdir(host, user, path)
 }
 func (a *App) SftpRename(host, user, oldPath, newPath string) error {
 	c, err := a.sftpCtrl()
 	if err != nil {
+		return err
+	}
+	if err := validateSFTPHost(host); err != nil {
 		return err
 	}
 	return c.Rename(host, user, oldPath, newPath)
@@ -1081,6 +1351,9 @@ func (a *App) SftpRemoveRecursive(host, user, path string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateSFTPHost(host); err != nil {
+		return err
+	}
 	return c.RemoveRecursive(host, user, path)
 }
 
@@ -1090,6 +1363,9 @@ func (a *App) SftpRemoveRecursive(host, user, path string) error {
 func (a *App) SftpPutRecursive(id, host, user, local, remoteDir string, resume bool, partPath string) error {
 	c, err := a.sftpCtrl()
 	if err != nil {
+		return err
+	}
+	if err := validateSFTPHost(host); err != nil {
 		return err
 	}
 	if err := c.TransferPutTree(sftp.TransferRequest{ID: id, Host: host, User: user, Remote: remoteDir, Local: local, Resume: resume, PartPath: partPath, Atomic: a.sftpAtomic()}, a.emitProgress); err != nil {
@@ -1113,6 +1389,9 @@ func (a *App) SftpTransferCancel(id string) bool {
 func (a *App) SftpMove(host, user, oldPath, newPath string) error {
 	c, err := a.sftpCtrl()
 	if err != nil {
+		return err
+	}
+	if err := validateSFTPHost(host); err != nil {
 		return err
 	}
 	return c.Rename(host, user, oldPath, newPath)
@@ -1182,28 +1461,22 @@ func (a *App) CopyFilesToClipboard(paths []string) error {
 // CopyLocal 复制本地文件/目录到 dst。拒绝把 src 复制进它自己的子树。
 // 与远端无关：复用 internal/localfs（纯本地、只依赖标准库）。
 func (a *App) CopyLocal(src, dst string) error {
-	sp, err := filepath.Abs(src)
+	rep, err := localfs.CopyWithReport(src, dst)
 	if err != nil {
 		return err
 	}
-	dp, err := filepath.Abs(dst)
-	if err != nil {
-		return err
+	if len(rep.SkippedSymlinks) > 0 {
+		a.logf("本地复制跳过了 %d 个符号链接/链接目录（不会复制其内容）: %v", len(rep.SkippedSymlinks), rep.SkippedSymlinks)
 	}
-	if sp == dp {
-		// 源与目标同一路径：继续下去 copyFile 会先把源文件 O_TRUNC 成 0 字节，
-		// 再读到空内容（把文件拖到它自己所在面板即可命中）。
-		return nil
-	}
-	if localfs.IsSubPath(sp, dp) {
-		return fmt.Errorf("拒绝复制到自身子树: %s → %s", sp, dp)
-	}
-	return localfs.Copy(sp, dp)
+	return nil
 }
 
 func (a *App) SftpConnect(host string) error {
 	c, err := a.sftpCtrl()
 	if err != nil {
+		return err
+	}
+	if err := validateSFTPHost(host); err != nil {
 		return err
 	}
 	return c.Connect(host, "")
@@ -1213,10 +1486,16 @@ func (a *App) SftpDisconnect(host string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateSFTPHost(host); err != nil {
+		return err
+	}
 	return c.Disconnect(host)
 }
 func (a *App) SftpConnected(host string) bool {
 	if a.sftp == nil {
+		return false
+	}
+	if !forward.ValidateHost(host) {
 		return false
 	}
 	return a.sftp.Connected(host)
@@ -1234,11 +1513,19 @@ func (a *App) SftpProbe(host string) bool {
 	if a.sftp == nil {
 		return false
 	}
+	if !forward.ValidateHost(host) {
+		return false
+	}
 	return a.sftp.Probe(context.Background(), host, "")
 }
 
 // DeleteLocal removes a local file or directory (recursively for dirs).
 func (a *App) DeleteLocal(path string) error {
+	// 先按原始输入过一遍闸门：Linux 上 filepath.Abs 会把 "\\server\share" 之类
+	// Windows 风格 UNC 根变成相对路径，若只查 Abs 后结果就漏掉了跨平台根判定。
+	if err := checkDeletablePath(path); err != nil {
+		return err
+	}
 	p, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -1251,24 +1538,84 @@ func (a *App) DeleteLocal(path string) error {
 
 // checkDeletablePath is the M9 defense-in-depth gate: these paths are never
 // handed to os.RemoveAll — the Unix filesystem root, Windows volume roots
-// (e.g. "C:\"), and the user's home directory itself (exact match only).
+// (e.g. "C:\"), UNC share roots, extended/device roots (\\?\ / \\.\),
+// and the user's home directory itself (case-insensitive exact match).
 func checkDeletablePath(p string) error {
-	if p == string(filepath.Separator) {
+	if strings.TrimSpace(p) == "" {
+		return errors.New("拒绝删除空路径")
+	}
+	clean := filepath.Clean(p)
+	if clean == string(filepath.Separator) {
 		return fmt.Errorf("拒绝删除文件系统根目录: %s", p)
 	}
-	if isVolumeRoot(p) {
-		return fmt.Errorf("拒绝删除磁盘根目录: %s", p)
+	// 同时按原始输入与 Clean 后路径判定：在 Unix 上 filepath.Clean 会把
+	// "//server/share" 折叠成 "/server/share"，单看 clean 会漏掉跨平台的 UNC 根。
+	if isVolumeRoot(p) || isVolumeRoot(clean) {
+		return fmt.Errorf("拒绝删除磁盘/共享根目录: %s", p)
 	}
-	if home, err := os.UserHomeDir(); err == nil && p == filepath.Clean(home) {
+	if home, err := os.UserHomeDir(); err == nil && home != "" &&
+		deletionPathKey(clean) == deletionPathKey(home) {
 		return fmt.Errorf("拒绝删除用户主目录: %s", p)
 	}
 	return nil
 }
 
-// isVolumeRoot reports whether p is a Windows volume root such as "C:\" or "C:".
+// isVolumeRoot 报告 p 是否是文件系统/卷/共享的根：Windows 盘符根（"C:\"、"C:"）、
+// UNC 共享根（"\\server\share"）、扩展路径卷根（"\\?\C:\"）与设备根
+// （"\\.\..."）、以及纯分隔符根（POSIX "/"）。纯词法判定，跨平台一致（测试在
+// 非 Windows 上也必须拒绝 Windows 风格根路径）。
 func isVolumeRoot(p string) bool {
-	return (len(p) == 2 && p[1] == ':') ||
-		(len(p) == 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/'))
+	if p == "" {
+		return false
+	}
+	s := strings.ReplaceAll(p, "\\", "/")
+	t := strings.TrimRight(s, "/")
+	if t == "" {
+		return true
+	}
+	low := strings.ToLower(t)
+	switch {
+	case strings.HasPrefix(low, "//?/unc/"):
+		return len(splitPathParts(t[len("//?/UNC/"):])) <= 2
+	case strings.HasPrefix(low, "//?/") || strings.HasPrefix(low, "//./"):
+		return len(splitPathParts(t[4:])) <= 1
+	case strings.HasPrefix(t, "//"):
+		return len(splitPathParts(t[2:])) <= 2
+	}
+	if len(t) >= 2 && t[1] == ':' && isASCIIAlpha(t[0]) {
+		return strings.TrimLeft(t[2:], "/") == ""
+	}
+	return false
+}
+
+// splitPathParts 返回斜杠分隔路径中的非空分量。
+func splitPathParts(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, "/") {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// deletionPathKey 把路径归一成用于 home 比较的键：统一斜杠、去尾分隔符、剥扩展/设备
+// 前缀、小写化（大小写不敏感，避免 Windows 上换个大小写就被当成"不是 home"）。
+func deletionPathKey(p string) string {
+	s := strings.ReplaceAll(p, "\\", "/")
+	t := strings.TrimRight(s, "/")
+	low := strings.ToLower(t)
+	switch {
+	case strings.HasPrefix(low, "//?/unc/"):
+		t = "//" + t[len("//?/UNC/"):]
+	case strings.HasPrefix(low, "//?/") || strings.HasPrefix(low, "//./"):
+		t = t[4:]
+	}
+	return strings.ToLower(strings.TrimRight(t, "/"))
 }
 
 // MkdirLocal creates a local directory (and parents).
@@ -1277,7 +1624,34 @@ func (a *App) MkdirLocal(path string) error {
 }
 
 // RenameLocal renames/moves a local file or directory.
+//
+// 新发现 #9：预检目标是否存在。目标已存在且源或目标任一方为目录时返回明确中文错误，
+// 绝不先删目标（Windows MoveFileEx 不能覆盖已有目录；跨平台也避免误删目录）。文件→
+// 文件保持 os.Rename 的原子覆盖语义；目标不存在时正常改名。
 func (a *App) RenameLocal(oldPath, newPath string) error {
+	if strings.TrimSpace(oldPath) == "" || strings.TrimSpace(newPath) == "" {
+		return errors.New("重命名路径不能为空")
+	}
+	if filepath.Clean(oldPath) == filepath.Clean(newPath) {
+		if _, err := os.Lstat(oldPath); err != nil {
+			return err
+		}
+		return nil
+	}
+	if dstInfo, derr := os.Lstat(newPath); derr == nil {
+		if dstInfo.IsDir() {
+			return fmt.Errorf("目标路径已存在且为目录，拒绝覆盖: %s → %s", oldPath, newPath)
+		}
+		srcInfo, serr := os.Lstat(oldPath)
+		if serr != nil {
+			return serr
+		}
+		if srcInfo.IsDir() {
+			return fmt.Errorf("目标路径已存在且源为目录，拒绝覆盖: %s → %s", oldPath, newPath)
+		}
+	} else if !errors.Is(derr, fs.ErrNotExist) {
+		return derr
+	}
 	return os.Rename(oldPath, newPath)
 }
 
@@ -1370,6 +1744,9 @@ func (a *App) SftpHome(host string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := validateSFTPHost(host); err != nil {
+		return "", err
+	}
 	home, err := c.Home(host, "")
 	if err != nil {
 		return "", err
@@ -1445,6 +1822,9 @@ func (a *App) SftpSearch(req RemoteSearchRequest) (sftp.SearchOutcome, error) {
 	c, cerr := a.sftpCtrl()
 	if cerr != nil {
 		return sftp.SearchOutcome{}, cerr
+	}
+	if err := validateSFTPHost(req.Host); err != nil {
+		return sftp.SearchOutcome{}, err
 	}
 	out, err := c.Search(ctx, req.Host, "", req.Root, req.Pattern, normDepth(req.MaxDepth), req.Limit,
 		func(scanned int) {
@@ -1579,6 +1959,9 @@ func (a *App) ListLocations() Locations {
 // 时仍会写进 snapshotConfig 浅拷贝所共享的底层数组，与锁外的 TOML 编码并发即数据竞争。
 // 因此构造新数组（拷旧 + 追加）后整结构赋值；写锁内只赋值、无 IO，解锁后再落盘。
 func (a *App) AddBookmark(b config.Bookmark) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	if b.Path == "" || (b.Scope != "local" && b.Scope != "remote") {
 		return errors.New("invalid bookmark")
 	}
@@ -1611,6 +1994,9 @@ func (a *App) AddBookmark(b config.Bookmark) error {
 // 并发：同 AddBookmark —— 构造新数组逐项过滤，绝不 `a.cfg.Bookmarks[:0]` 原地复用
 // 底层数组（那是与锁外 TOML 编码的真数据竞争）。
 func (a *App) RemoveBookmark(scope, host, path string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	a.cfgMu.Lock()
 	if a.cfg == nil {
 		a.cfgMu.Unlock()
@@ -1757,6 +2143,9 @@ func (a *App) addLocalRecentLocked(path string, rememberLast bool) (changed bool
 // 空路径是**无操作**：守卫在 addLocalRecentLocked 内 ⇒ 公开绑定与内部路径（recordRecentSFTP）
 // 语义一致，且与 AddRemoteRecent(host/path 为空) 同口径（返回 nil、不落盘、内存态不变）。
 func (a *App) AddLocalRecent(path string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	a.cfgMu.Lock()
 	changed := a.addLocalRecentLocked(path, true)
 	a.cfgMu.Unlock()
@@ -1769,6 +2158,9 @@ func (a *App) AddLocalRecent(path string) error {
 // AddRemoteRecent 记录一次导航到的远端目录：去重置顶、上限 20，并写
 // LastRemoteDirs[host]。只有**面向用户的导航绑定**能写 last path（规格 §6.3.1）。
 func (a *App) AddRemoteRecent(host, path string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	a.cfgMu.Lock()
 	changed := a.addRemoteRecentLocked(host, path, true)
 	a.cfgMu.Unlock()
@@ -1796,6 +2188,9 @@ func (a *App) AddRemoteRecent(host, path string) error {
 // 反斜杠概念，Windows 上 filepath.Dir("/a/x") 会得到 "\a"）；localDir 是本机目录
 // （调用方用 filepath.Dir，Windows 上自然得到反斜杠）。
 func (a *App) recordRecentSFTP(host, remoteDir, localDir string, rememberLast bool) {
+	if a.configReadOnly() {
+		return
+	}
 	a.cfgMu.Lock()
 	if a.cfg == nil {
 		a.cfg = &config.AppConfig{}
@@ -1856,17 +2251,14 @@ func (a *App) OnShutdown() {
 	if a.updater != nil {
 		a.updater.Shutdown()
 	}
-	if a.cfg != nil {
+	if a.cfg != nil && !a.configReadOnly() {
 		_ = a.saveConfig()
 	}
 }
 
 // logf 发一条 system 事件（emit 未接线时静默），供生命周期路径上报不阻断启动/退出的异常。
 func (a *App) logf(format string, args ...any) {
-	if a.emit == nil {
-		return
-	}
-	a.emit(forward.Event{
+	a.emitEvent(forward.Event{
 		SourceType: "system",
 		SourceID:   "app",
 		TS:         time.Now().Format(time.RFC3339),
@@ -1898,10 +2290,51 @@ func (a *App) ListSyncRules() []config.SyncRule {
 	return out
 }
 
+var syncRuleIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// normalizeOptionalSyncID 归一化可选 ID：空串表示由后端生成；非空必须满足白名单
+// [A-Za-z0-9_-]+ 且长度有界（M2：ID 会拼进 sync-<id>.json，绝不允许 ../ 等路径成分）。
+func normalizeOptionalSyncID(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", nil
+	}
+	if len(id) > 128 || !syncRuleIDPattern.MatchString(id) {
+		return "", fmt.Errorf("同步规则 ID 不合法: %q（只允许字母、数字、下划线和连字符）", id)
+	}
+	return id, nil
+}
+
+// validateSyncRuleID 校验必填的同步规则 ID（Update/Delete 等入口）。
+func validateSyncRuleID(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", errors.New("同步规则 ID 不能为空")
+	}
+	if len(id) > 128 || !syncRuleIDPattern.MatchString(id) {
+		return "", fmt.Errorf("同步规则 ID 不合法: %q（只允许字母、数字、下划线和连字符）", id)
+	}
+	return id, nil
+}
+
 func (a *App) CreateSyncRule(r config.SyncRule) (config.SyncRule, error) {
+	if a.configReadOnly() {
+		return r, ErrConfigReadOnly
+	}
+	id, err := normalizeOptionalSyncID(r.ID)
+	if err != nil {
+		return r, err
+	}
+	if id == "" {
+		// 后端生成 ID 必须在 ValidateSyncRule 之前：sync.ValidateSyncRule 也校验
+		// ID 非空（M2 的纵深防御），空 ID 交给它会被误判为非法请求。
+		id = config.NewSyncID()
+	}
+	r.ID = id
 	if err := sync.ValidateSyncRule(r); err != nil {
 		return r, err
 	}
+	r.Normalize()
 	a.cfgMu.Lock()
 	if a.cfg == nil {
 		a.cfg = &config.AppConfig{}
@@ -1913,10 +2346,12 @@ func (a *App) CreateSyncRule(r config.SyncRule) (config.SyncRule, error) {
 			return r, errors.New("已存在完全相同的同步规则")
 		}
 	}
-	if r.ID == "" {
-		r.ID = config.NewSyncID()
+	for _, e := range a.cfg.Syncs {
+		if e.ID == r.ID {
+			a.cfgMu.Unlock()
+			return r, errors.New("同步规则 ID 已存在")
+		}
 	}
-	r.Normalize()
 	// A1: 构造新数组（拷旧 + 追加）后整字段赋值；锁内无 IO，解锁后落盘。
 	ns := make([]config.SyncRule, 0, len(a.cfg.Syncs)+1)
 	ns = append(ns, a.cfg.Syncs...)
@@ -1927,13 +2362,22 @@ func (a *App) CreateSyncRule(r config.SyncRule) (config.SyncRule, error) {
 }
 
 func (a *App) UpdateSyncRule(r config.SyncRule) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	sc, serr := a.syncCtrl()
 	if serr != nil {
 		return serr
 	}
+	id, err := validateSyncRuleID(r.ID)
+	if err != nil {
+		return err
+	}
+	r.ID = id
 	if err := sync.ValidateSyncRule(r); err != nil {
 		return err
 	}
+	r.Normalize()
 	a.cfgMu.Lock()
 	if a.cfg == nil {
 		a.cfgMu.Unlock()
@@ -1950,6 +2394,17 @@ func (a *App) UpdateSyncRule(r config.SyncRule) error {
 		a.cfgMu.Unlock()
 		return errors.New("sync rule not found")
 	}
+	// M2：与 Create 相同的去重（排除自身），避免编辑出两条完全相同的规则。
+	for i, e := range a.cfg.Syncs {
+		if i == idx {
+			continue
+		}
+		if e.Host == r.Host && e.RemotePath == r.RemotePath &&
+			e.LocalPath == r.LocalPath && e.Kind == r.Kind {
+			a.cfgMu.Unlock()
+			return errors.New("已存在完全相同的同步规则")
+		}
+	}
 	r.Enabled = false
 	// A1: 拷旧数组后替换，整字段赋值；锁内无 IO。
 	ns := make([]config.SyncRule, len(a.cfg.Syncs))
@@ -1964,6 +2419,14 @@ func (a *App) UpdateSyncRule(r config.SyncRule) error {
 }
 
 func (a *App) DeleteSyncRule(id string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
+	// M2：Delete 会用 id 拼 state 路径，必须先校验白名单，绝不能带 ../ 越界删除。
+	id, err := validateSyncRuleID(id)
+	if err != nil {
+		return err
+	}
 	sc, serr := a.syncCtrl()
 	if serr != nil {
 		return serr
@@ -1999,6 +2462,9 @@ func (a *App) DeleteSyncRule(id string) error {
 }
 
 func (a *App) StartSyncRule(id string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	sc, serr := a.syncCtrl()
 	if serr != nil {
 		return serr
@@ -2010,12 +2476,21 @@ func (a *App) StartSyncRule(id string) error {
 	if err := sc.Start(rule); err != nil {
 		return err
 	}
-	rule.Enabled = true
-	a.updateSyncRule(rule)
+	// H7：只按 ID 定点更新 Enabled，绝不用启动前的旧结构体覆盖并发的 UpdateSyncRule。
+	if !a.setSyncRuleEnabled(id, true) {
+		// 启动期间规则被并发删除：停掉刚起来的 loop，并清掉它可能重建的状态/临时文件。
+		_ = sc.Stop(id)
+		_ = os.Remove(filepath.Join(stateDir(), "sync-"+rule.ID+".json"))
+		_, _ = sync.CleanupParts(rule.LocalPath, id)
+		return errors.New("sync rule not found")
+	}
 	return a.saveConfig()
 }
 
 func (a *App) StopSyncRule(id string) error {
+	if a.configReadOnly() {
+		return ErrConfigReadOnly
+	}
 	sc, serr := a.syncCtrl()
 	if serr != nil {
 		return serr
@@ -2023,9 +2498,7 @@ func (a *App) StopSyncRule(id string) error {
 	if err := sc.Stop(id); err != nil {
 		return err
 	}
-	if rule, ok := a.findSyncRule(id); ok {
-		rule.Enabled = false
-		a.updateSyncRule(rule)
+	if a.setSyncRuleEnabled(id, false) {
 		return a.saveConfig()
 	}
 	return nil
@@ -2104,21 +2577,29 @@ func (a *App) findSyncRule(id string) (config.SyncRule, bool) {
 	return config.SyncRule{}, false
 }
 
-func (a *App) updateSyncRule(u config.SyncRule) {
+// setSyncRuleEnabled 按 ID 定点更新同步规则 Enabled（H7），返回是否命中。
+func (a *App) setSyncRuleEnabled(id string, enabled bool) bool {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
 	if a.cfg == nil {
-		return
+		return false
 	}
-	// A1: 拷旧数组后替换匹配项，整字段赋值；落盘由调用方在解锁后负责。
-	ns := make([]config.SyncRule, len(a.cfg.Syncs))
-	copy(ns, a.cfg.Syncs)
-	for i := range ns {
-		if ns[i].ID == u.ID {
-			ns[i] = u
+	idx := -1
+	for i := range a.cfg.Syncs {
+		if a.cfg.Syncs[i].ID == id {
+			idx = i
+			break
 		}
 	}
+	if idx < 0 {
+		return false
+	}
+	// A1: 拷旧数组后仅改匹配项 Enabled，整字段赋值；落盘由调用方在解锁后负责。
+	ns := make([]config.SyncRule, len(a.cfg.Syncs))
+	copy(ns, a.cfg.Syncs)
+	ns[idx].Enabled = enabled
 	a.cfg.Syncs = ns
+	return true
 }
 
 // localStateOf 读取本地文件现状，供冲突裁决使用（只读，不做传输）。

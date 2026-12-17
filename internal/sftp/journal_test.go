@@ -26,14 +26,14 @@ func TestJournalBeginDoneRecover(t *testing.T) {
 	if got[0].Host != "h1" || got[0].User != "u1" {
 		t.Fatalf("恢复条目必须带 host/user，got host=%q user=%q", got[0].Host, got[0].User)
 	}
-	if err := j.Done("h1", "u1", "/data/a.txt"); err != nil {
+	if err := j.Done("h1", "u1", "/data/a.txt", "/data/a.txt.sshore-sftppart-bak-1", "/data/a.txt.sshore-sftppart-t1-2"); err != nil {
 		t.Fatal(err)
 	}
 	if got := j.Recover(); len(got) != 0 {
 		t.Fatalf("完成后不应再报告，got %v", got)
 	}
 	// 幂等：done 不存在也算成功
-	if err := j.Done("h1", "u1", "/data/none.txt"); err != nil {
+	if err := j.Done("h1", "u1", "/data/none.txt", "none.bak", "none.part"); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Remove(filepath.Join(dir, "swap-entries.json"))
@@ -83,14 +83,14 @@ func TestJournalPersistsAcrossInstances(t *testing.T) {
 		t.Fatalf("重启后应恢复出两条未完成目标，got %v", got)
 	}
 
-	// Done 只移除指定 (host,user) 的指定目标，不影响其它条目。
-	if err := j2.Done("h1", "u1", "/data/a.txt"); err != nil {
+	// Done 只移除指定完整身份的条目，不影响其它条目。
+	if err := j2.Done("h1", "u1", "/data/a.txt", "/data/a.txt.bak", "/data/a.txt.part"); err != nil {
 		t.Fatal(err)
 	}
 	if got := newSwapJournal(dir).Recover(); len(got) != 1 || got[0].Target != "/data/b.txt" {
 		t.Fatalf("Done 后应只剩 b.txt，got %v", got)
 	}
-	if err := j2.Done("h1", "u1", "/data/b.txt"); err != nil {
+	if err := j2.Done("h1", "u1", "/data/b.txt", "/data/b.txt.bak", "/data/b.txt.part"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "swap-entries.json")); !os.IsNotExist(err) {
@@ -140,7 +140,7 @@ func TestJournalSameTargetDifferentHostsCoexist(t *testing.T) {
 		t.Fatalf("不同主机的同名 target 必须各留一条，got %+v", got)
 	}
 	// Done 只删本主机那条。
-	if err := j.Done("hostA", "ua", "/data/a.txt"); err != nil {
+	if err := j.Done("hostA", "ua", "/data/a.txt", "/data/a.bak", "/data/a.part"); err != nil {
 		t.Fatal(err)
 	}
 	got = j.Recover()
@@ -179,7 +179,7 @@ func TestJournalSameTargetDifferentUsersCoexist(t *testing.T) {
 	}
 
 	// Done(ua) 只删 ua 那条，ub 的中断现场原样保留。
-	if err := j.Done("h1", "ua", "/data/a.txt"); err != nil {
+	if err := j.Done("h1", "ua", "/data/a.txt", "/data/a.bak-a", "/data/a.part-a"); err != nil {
 		t.Fatal(err)
 	}
 	got = j.Recover()
@@ -187,13 +187,13 @@ func TestJournalSameTargetDifferentUsersCoexist(t *testing.T) {
 		t.Fatalf("Done(ua) 不得误删 ub 的条目，got %+v", got)
 	}
 	// Done(ua) 幂等重放也不能动 ub。
-	if err := j.Done("h1", "ua", "/data/a.txt"); err != nil {
+	if err := j.Done("h1", "ua", "/data/a.txt", "/data/a.bak-a", "/data/a.part-a"); err != nil {
 		t.Fatal(err)
 	}
 	if got = j.Recover(); len(got) != 1 || got[0].User != "ub" {
 		t.Fatalf("Done 重放后 ub 条目仍须保留，got %+v", got)
 	}
-	if err := j.Done("h1", "ub", "/data/a.txt"); err != nil {
+	if err := j.Done("h1", "ub", "/data/a.txt", "/data/a.bak-b", "/data/a.part-b"); err != nil {
 		t.Fatal(err)
 	}
 	if got = j.Recover(); len(got) != 0 {
@@ -245,5 +245,34 @@ func TestJournalDoesNotLeaveTempFiles(t *testing.T) {
 		if e.Name() != "swap-entries.json" {
 			t.Fatalf("journal 目录只应有 swap-entries.json，got %s", e.Name())
 		}
+	}
+}
+
+// M3: Done 必须按完整身份 (host,user,target,bak,part) 删除：旧条目 E1 的恢复收尾绝不能
+// 清掉同键新上传 E2 的 intent（否则 E2 的 backup-swap 失去 journal 保护）。
+func TestJournalDoneMatchesFullIdentity(t *testing.T) {
+	dir := t.TempDir()
+	j := newSwapJournal(dir)
+	if err := j.Begin("h1", "u1", "/data/a.txt", "/data/a.bak-1", "/data/a.part-1"); err != nil {
+		t.Fatal(err)
+	}
+	// 新上传 Begin 同 (host,user,target) 但不同 bak/part（S1 守卫后正常发生）。
+	if err := j.Begin("h1", "u1", "/data/a.txt", "/data/a.bak-2", "/data/a.part-2"); err != nil {
+		t.Fatal(err)
+	}
+	// 恢复旧 E1 后调用 Done(E1)：不得删除 E2。
+	if err := j.Done("h1", "u1", "/data/a.txt", "/data/a.bak-1", "/data/a.part-1"); err != nil {
+		t.Fatal(err)
+	}
+	got := j.Recover()
+	if len(got) != 1 || got[0].Bak != "/data/a.bak-2" || got[0].Part != "/data/a.part-2" {
+		t.Fatalf("Done(E1) 不得误清同键新上传 E2，got %+v", got)
+	}
+	// 用 E2 的完整身份才允许删除。
+	if err := j.Done("h1", "u1", "/data/a.txt", "/data/a.bak-2", "/data/a.part-2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := j.Recover(); len(got) != 0 {
+		t.Fatalf("Done(E2) 后应清空，got %+v", got)
 	}
 }

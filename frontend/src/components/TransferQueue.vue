@@ -1,7 +1,8 @@
 <script setup>
 import { computed } from 'vue'
 import { statusClass, summarizeQueue, directionArrow,
-  speedOf, etaOf, fmtSpeed, rowNote, rowProgressText, barModel, activeActions, failedActions } from '../utils/queue'
+  speedOf, etaOf, fmtSpeed, rowNote, rowProgressText, barModel, activeActions, failedActions,
+  displayStatus, elapsedOf } from '../utils/queue'
 
 const props = defineProps({
   transfers: { type: Array, default: () => [] },
@@ -28,10 +29,9 @@ function fmtSize(bytes) {
 
 function fmtElapsed(t) {
   // Finished/failed items freeze their duration (t.elapsed); only in-progress
-  // items tick with the live clock.
-  const s = t.status === '处理中'
-    ? Math.max(0, Math.floor((props.now - t.startedAt) / 1000))
-    : (t.elapsed || 0)
+  // items tick with the live clock. 排队未派发项不把等待时间算进耗时（显示占位）。
+  if (t.status === '处理中' && t.pending) return '—'
+  const s = elapsedOf(t, props.now)
   if (s < 60) return s + 's'
   const m = Math.floor(s / 60)
   return m + 'm ' + (s % 60) + 's'
@@ -69,7 +69,7 @@ function onAct(name, t) { emit(name, t) }
           <template v-if="speedText(t)"> | {{ speedText(t) }}</template>
           <template v-if="etaText(t)"> | {{ etaText(t) }}</template>
         </span>
-        <span class="status" :class="statusClass(t.status)">{{ t.status }}</span>
+        <span class="status" :class="statusClass(t.status)">{{ displayStatus(t) }}</span>
         <span v-if="rowNote(t)" class="note" :class="{ err: t.status === '失败' || t.status === '取消' }" :title="rowNote(t)">{{ rowNote(t) }}</span>
         <span v-if="acts(t).length" class="acts">
           <button v-for="a in acts(t)" :key="a" class="act" :data-act="a" :disabled="a === 'cancel' && !!t.pendingCancel" @click="onAct(a, t)">

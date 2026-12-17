@@ -68,6 +68,16 @@ function syncWindowBg(theme) {
   try { SyncWindowBackground(theme).catch(() => {}) } catch (e) { /* 静默 */ }
 }
 
+// 保存串行化：SetSettings 是整结构覆盖，若两次 save() 并发（用户快速连点设置项），
+// 较早发出的请求可能晚到并把较新的值覆盖回旧快照。这里用 Promise 链保证「后一次调用一定在
+// 前一次完成后才发出」，且 payload 在执行时读取，最后落盘的必是最新状态。
+let saveChain = Promise.resolve()
+function enqueueSave(fn) {
+  const run = saveChain.then(fn, fn)
+  saveChain = run.catch(() => {})
+  return run
+}
+
 // —— Pinia store -------------------------------------------------------------
 
 export const useSettingsStore = defineStore('settings', {
@@ -107,19 +117,21 @@ export const useSettingsStore = defineStore('settings', {
       this.ensureSystemListener()
     },
     async save() {
-      await SetSettings({
-        theme: this.theme,
-        font_scale: this.fontScale,
-        latin_font: this.latinFont,
-        cjk_font: this.cjkFont,
-        auto_start_on_launch: this.autoStartOnLaunch,
-        auto_reconnect_default: this.autoReconnectDefault,
-        sftp_transport: this.sftpTransport,
-        // 显式字段清单必须齐全：SetSettings 是整结构覆盖，漏字段会把后端值清零（spec §6 跳过双写修复）。
-        update_check_auto: this.updateCheckAuto,
-        update_check_interval_hours: this.updateCheckIntervalHours,
-        update_skipped_version: this.updateSkippedVersion,
-        update_source: this.updateSource,
+      return enqueueSave(async () => {
+        await SetSettings({
+          theme: this.theme,
+          font_scale: this.fontScale,
+          latin_font: this.latinFont,
+          cjk_font: this.cjkFont,
+          auto_start_on_launch: this.autoStartOnLaunch,
+          auto_reconnect_default: this.autoReconnectDefault,
+          sftp_transport: this.sftpTransport,
+          // 显式字段清单必须齐全：SetSettings 是整结构覆盖，漏字段会把后端值清零（spec §6 跳过双写修复）。
+          update_check_auto: this.updateCheckAuto,
+          update_check_interval_hours: this.updateCheckIntervalHours,
+          update_skipped_version: this.updateSkippedVersion,
+          update_source: this.updateSource,
+        })
       })
     },
     // 「恢复默认」：把更新区 4 个字段复位为出厂默认（auto=true / 12h / 空跳过 / 空源）。

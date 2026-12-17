@@ -234,4 +234,33 @@ describe('sftpui store', () => {
     expect(GetSftpUI).not.toHaveBeenCalled()
     expect(SaveSftpUI).not.toHaveBeenCalled()
   })
+
+  it('排序写盘串行化：第一轮 Save 未完成前，第二轮不会开始 GetSftpUI（避免旧快照覆盖新排序）', async () => {
+    const s = useSftpUIStore()
+    await s.load()
+    GetSftpUI.mockClear()
+    SaveSftpUI.mockClear()
+    let release
+    SaveSftpUI.mockImplementationOnce(() => new Promise((resolve) => { release = resolve }))
+    SaveSftpUI.mockResolvedValue(undefined)
+
+    const p1 = s.setSort('local', 'size', -1)
+    await Promise.resolve()
+    await Promise.resolve()
+    const p2 = s.setSort('remote', 'name', -1)
+    // 第一轮 Save 仍在挂起：第二轮不得发起 GetSftpUI
+    await Promise.resolve()
+    expect(GetSftpUI).toHaveBeenCalledTimes(1)
+    expect(SaveSftpUI).toHaveBeenCalledTimes(1)
+    release()
+    await Promise.all([p1, p2])
+    expect(GetSftpUI).toHaveBeenCalledTimes(2)
+    expect(SaveSftpUI).toHaveBeenCalledTimes(2)
+    // 最终落盘的 payload 带上两次排序变更
+    const last = SaveSftpUI.mock.calls.at(-1)[0]
+    expect(last.sort_local_key).toBe('size')
+    expect(last.sort_local_dir).toBe(-1)
+    expect(last.sort_remote_key).toBe('name')
+    expect(last.sort_remote_dir).toBe(-1)
+  })
 })
