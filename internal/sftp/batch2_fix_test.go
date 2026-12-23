@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -58,13 +59,13 @@ func TestBatch2ValidateDegradedBoundary169to172(t *testing.T) {
 	id := "abcdef12" // 8 字符
 	for _, n := range []int{169, 170, 171, 172} {
 		target := "/" + strings.Repeat("y", n-1) // len == n
-		part := filepath.Join("/", ShortPartName(id))
+		part := path.Join("/", ShortPartName(id))
 		if err := validatePartPathForTarget(part, target, true); err != nil {
 			t.Fatalf("len(target)=%d 的退化短名应放行: %v", n, err)
 		}
 	}
 	target168 := "/" + strings.Repeat("y", 167) // len == 168，常规名恰好 200
-	if err := validatePartPathForTarget(filepath.Join("/", ShortPartName(id)), target168, true); err == nil {
+	if err := validatePartPathForTarget(path.Join("/", ShortPartName(id)), target168, true); err == nil {
 		t.Fatal("len(target)=168 时退化短名应被拒绝（常规名放得下）")
 	}
 }

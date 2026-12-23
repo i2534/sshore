@@ -2,8 +2,6 @@ package sshconn
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -41,8 +39,10 @@ func TestBatch2ControlPathFixedLengthHashName(t *testing.T) {
 func TestBatch2ControlDirUIDIsolated(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
 	t.Setenv("XDG_RUNTIME_DIR", "")
-	if got, want := ControlDir(), filepath.Join(dir, fmt.Sprintf("sshore-sftp-ctrl-%d", os.Getuid())); got != want {
+	if got, want := ControlDir(), filepath.Join(dir, "sshore-sftp-ctrl-"+uidSuffix()); got != want {
 		t.Fatalf("ControlDir = %q, want %q", got, want)
 	}
 }
