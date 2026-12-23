@@ -46,6 +46,9 @@ func NewCtxRunner() CtxRunner {
 		cmd := exec.CommandContext(ctx, resolveExecName(name), args...)
 		procAttrHideConsole(cmd)
 		isolateAndCancel(cmd)
+		// M17：ctx 超时杀直接子进程后，若孙进程仍持有管道写端，
+		// 没有 WaitDelay 则 cmd.Run() 会永久阻塞。
+		cmd.WaitDelay = streamWaitDelay
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr

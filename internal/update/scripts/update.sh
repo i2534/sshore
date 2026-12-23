@@ -70,7 +70,7 @@ done
 
 # 3) 自检 pending 存在且大小一致
 [ -f "$PENDING" ] || fail 3 "pending 已消失"
-actual=$(wc -c < "$PENDING")
+actual=$(wc -c < "$PENDING" | tr -d '[:space:]')
 [ "$actual" = "$SIZE" ] || fail 3 "pending 大小不符：$actual != $SIZE"
 
 # 4) 清理更早备份（只留最近一份；绝不删 pending、sidecar、脚本、日志）

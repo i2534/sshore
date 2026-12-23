@@ -127,8 +127,10 @@ func TestIncompleteAlignClearsPendingAndFreezesEventDelete(t *testing.T) {
 	if got.DeleteNeedsConfirm {
 		t.Fatalf("冻结拒绝的批次绝不能标记可确认，得到 %+v", got)
 	}
-	if got.DeletePending != 1 {
-		t.Fatalf("新事件待删应保留等待下一轮完整对账，得到 %+v", got)
+	// H2：硬拒绝必须清空 pendingDel（否则 priorPending 恒 >=1，事件路径永久卡死）。
+	// 下一轮完整对账会重新评估删除候选，无需残留旧清单。
+	if got.DeletePending != 0 || got.DeleteFingerprint != "" {
+		t.Fatalf("硬拒绝后挂起清单/指纹必须清空，得到 %+v", got)
 	}
 }
 
@@ -267,8 +269,9 @@ func TestDeleteEventWithRemoteMetadataStillPresentIsWrite(t *testing.T) {
 	})
 }
 
-// 全量对账前必须清空 r.queue / r.resolved（重连残留事件与裁决不得带入新基线）。
-func TestAlignClearsStaleQueueResolvedAndPending(t *testing.T) {
+// H1：全量对账不得丢弃尚未消费的用户裁决（r.resolved 及其对应 r.queue 键）。
+// pendingDel 由本轮扫描重算（空快照 ⇒ 无删除候选），可确认标记随之作废。
+func TestAlignPreservesUnconsumedResolved(t *testing.T) {
 	local := t.TempDir()
 	rule := dirRule(local)
 	lm := &scriptedListMany{tree: map[string][]sftp.Item{"/r": {}}}
@@ -287,12 +290,17 @@ func TestAlignClearsStaleQueueResolvedAndPending(t *testing.T) {
 	c.align(r)
 	r.mu.Lock()
 	q, res, pend := len(r.queue), len(r.resolved), len(r.pendingDel)
+	_, qKept := r.queue["stale.txt"]
+	act, resKept := r.resolved["stale.txt"]
 	r.mu.Unlock()
-	if q != 0 || res != 0 || pend != 0 {
-		t.Fatalf("全量对账前必须清空 queue/resolved/pendingDel，得到 queue=%d resolved=%d pending=%d", q, res, pend)
+	if q != 1 || !qKept || res != 1 || !resKept || act != ActionGet {
+		t.Fatalf("align 不得丢失未消费的 resolved/queue，得到 queue=%d resolved=%d pend=%d", q, res, pend)
+	}
+	if pend != 0 {
+		t.Fatalf("本轮重算后 pendingDel 应为 0，得到 %d", pend)
 	}
 	if c.Stats()[rule.ID].DeleteNeedsConfirm {
-		t.Fatalf("清空后不得保留陈旧可确认标记: %+v", c.Stats()[rule.ID])
+		t.Fatalf("重算后不得保留陈旧可确认标记: %+v", c.Stats()[rule.ID])
 	}
 }
 
@@ -893,6 +901,8 @@ func TestEmptyDirDeleteNeedsConfirmAndCanConfirm(t *testing.T) {
 	if err := c.ConfirmDeletes(rule.ID, got.DeleteFingerprint); err != nil {
 		t.Fatalf("确认删空失败: %v", err)
 	}
+	// H3：确认只入队；驱动 loop 消费后才删除。
+	c.drainConfirmedDeletes(r)
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("确认后应删除最后一个文件，stat err=%v", err)
 	}

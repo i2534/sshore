@@ -90,7 +90,7 @@ func TestGoBackendPutOverwritesExistingTarget(t *testing.T) {
 		t.Fatalf("成功后不得残留 .part/.bak: %v", temps)
 	}
 	// 成功提交后 journal 必须清空（Begin→Done），且不留磁盘文件。
-	if got := g.journal.Recover(); len(got) != 0 {
+	if got := g.journal.Load().Recover(); len(got) != 0 {
 		t.Fatalf("成功提交后 journal 不应有未完成项: %v", got)
 	}
 	if _, err := os.Stat(filepath.Join(jdir, "swap-entries.json")); !os.IsNotExist(err) {
@@ -233,12 +233,12 @@ func TestGoBackendPutLocalReadErrorNotMaskedByStderr(t *testing.T) {
 	if te.RemoteMsg != "" {
 		t.Fatalf("本地读失败不得附 RemoteMsg（会盖掉真正的本地原因），got %q", te.RemoteMsg)
 	}
-	// .part 已真实建立（远端 OpenFile 先成功），按契约保留并如实上报。
-	if te.PartPath == "" {
-		t.Fatalf("远端 .part 已建立时必须给出 PartPath")
+	// M4：目录源在 AcquireTransfer 之前即被拒绝，不得建立远端 .part。
+	if te.PartPath != "" {
+		t.Fatalf("非普通文件源应提前拒绝，不得给出 PartPath，got %q", te.PartPath)
 	}
-	if _, perr := os.Stat(filepath.Join(remoteRoot, te.PartPath)); perr != nil {
-		t.Fatalf("PartPath 必须真实存在: %v", perr)
+	if temps := remoteTemps(t, remoteRoot); len(temps) != 0 {
+		t.Fatalf("拒绝时不得建立远端 .part，got %v", temps)
 	}
 	msg := te.Error()
 	if strings.Contains(msg, noisy) {
@@ -324,7 +324,7 @@ func TestGoBackendPutLegacyNonAtomicWritesDirectly(t *testing.T) {
 	if temps := remoteTemps(t, remoteRoot); len(temps) != 0 {
 		t.Fatalf("legacy 面不得产生我方临时文件: %v", temps)
 	}
-	if got := g.journal.Recover(); len(got) != 0 {
+	if got := g.journal.Load().Recover(); len(got) != 0 {
 		t.Fatalf("legacy 面不得登记 journal: %v", got)
 	}
 	frames := sink.all()
@@ -707,11 +707,11 @@ func TestGoBackendSetJournalDir(t *testing.T) {
 	g := NewGoBackend(nil, nil)
 	defer g.CloseAll()
 	g.SetJournalDir(t.TempDir())
-	if g.journal == nil {
+	if g.journal.Load() == nil {
 		t.Fatal("非空目录必须建立 journal 实例")
 	}
 	g.SetJournalDir("")
-	if g.journal != nil {
+	if g.journal.Load() != nil {
 		t.Fatal("空目录必须把 journal 置 nil（不做崩溃恢复）")
 	}
 }
@@ -728,11 +728,11 @@ func TestCtrlSetJournalDirReachesGoBackend(t *testing.T) {
 	if !ok {
 		t.Fatalf("gosftp 选择器应解析出 *GoBackend, got %T", c.backend())
 	}
-	if gb.journal != nil {
+	if gb.journal.Load() != nil {
 		t.Fatal("未设置目录前 journal 应为 nil")
 	}
 	c.SetJournalDir(dir)
-	if gb.journal == nil {
+	if gb.journal.Load() == nil {
 		t.Fatal("构造后 SetJournalDir 必须送达已存在的 GoBackend")
 	}
 	c.CloseAll()
@@ -744,7 +744,7 @@ func TestCtrlSetJournalDirReachesGoBackend(t *testing.T) {
 	if !ok {
 		t.Fatal("懒构造应产出 *GoBackend")
 	}
-	if gb2.journal == nil {
+	if gb2.journal.Load() == nil {
 		t.Fatal("懒构造时必须带上此前注入的 journal 目录")
 	}
 	c2.CloseAll()

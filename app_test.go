@@ -2696,8 +2696,8 @@ func waitProcessExit(t *testing.T, p *osutil.Process) {
 	}
 }
 
-// H7（app 层）：StartTunnel 只能按 ID 把 Enabled 置 true，不得用启动前读到的旧结构
-// 覆盖并发 UpdateTunnel 写入的新字段。
+// H7（app 层）：启动期间并发 UpdateTunnel 改写配置时，StartTunnel 不得用旧
+// 快照把新配置标为启用（Update 已 Stop 并置 Enabled=false）；陈旧进程必须被回收。
 func TestStartTunnelFieldUpdatePreservesConcurrentEdit(t *testing.T) {
 	a := newTestApp(t)
 	entered := make(chan struct{})
@@ -2743,8 +2743,10 @@ func TestStartTunnelFieldUpdatePreservesConcurrentEdit(t *testing.T) {
 		t.Fatalf("并发 UpdateTunnel: %v", err)
 	}
 	close(release)
+	// Update 的 Stop 取消了正在 spawn 的 Start：ErrStartCancelled 语义下
+	// StartTunnel 返回 nil（隧道仍存在），但绝不把新配置标为启用。
 	if err := <-errCh; err != nil {
-		t.Fatalf("StartTunnel: %v", err)
+		t.Fatalf("StartTunnel（被 Update 取消）应返回 nil: %v", err)
 	}
 	got, ok := a.findTunnel("t1")
 	if !ok {
@@ -2753,17 +2755,14 @@ func TestStartTunnelFieldUpdatePreservesConcurrentEdit(t *testing.T) {
 	if got.Name != "new-name" || got.ListenPort != newPort || got.TargetPort != 8080 {
 		t.Fatalf("StartTunnel 用旧结构覆盖了并发更新的字段: %+v", got)
 	}
-	if !got.Enabled {
-		t.Fatalf("StartTunnel 后 Enabled 应为 true: %+v", got)
-	}
-	if err := a.StopTunnel("t1"); err != nil {
-		t.Fatalf("StopTunnel: %v", err)
+	if got.Enabled {
+		t.Fatalf("启动期间被 Update 改写后 Enabled 必须保持 false: %+v", got)
 	}
 	procMu.Lock()
 	p := proc
 	procMu.Unlock()
 	if p != nil {
-		_ = p.Kill() // 兜底清理：进程可能已被 Stop 的 SIGINT 终止
+		// 陈旧进程必须已被闸门 Kill（无需兜底 Kill 才能回收）。
 		waitProcessExit(t, p)
 	}
 }

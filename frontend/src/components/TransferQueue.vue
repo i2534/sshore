@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, watch, nextTick } from 'vue'
 import { statusClass, summarizeQueue, directionArrow,
   speedOf, etaOf, fmtSpeed, rowNote, rowProgressText, barModel, activeActions, failedActions,
   displayStatus, elapsedOf } from '../utils/queue'
@@ -11,6 +11,12 @@ const props = defineProps({
 const emit = defineEmits(['copy-failures', 'cancel', 'retry', 'resume', 'clean'])
 
 const summary = computed(() => summarizeQueue(props.transfers))
+const queueEl = ref(null)
+// N3：新传输项到达时滚到最新项（Tab 内容区高度由父级决定，不再受 140px 限制）。
+watch(() => props.transfers.length, async () => {
+  await nextTick()
+  if (queueEl.value) queueEl.value.scrollTop = queueEl.value.scrollHeight
+})
 
 function line(t) {
   // 兼容历史记录（无 direction/src/dst）：只显示文件名，保持既有渲染不变。
@@ -60,7 +66,7 @@ function onAct(name, t) { emit(name, t) }
 </script>
 
 <template>
-  <div v-if="transfers.length" class="queue">
+  <div v-if="transfers.length" ref="queueEl" class="queue">
     <div v-for="(t, i) in transfers" :key="i" class="t">
       <div class="row">
         <span class="name">{{ line(t) }}</span>
@@ -72,7 +78,7 @@ function onAct(name, t) { emit(name, t) }
         <span class="status" :class="statusClass(t.status)">{{ displayStatus(t) }}</span>
         <span v-if="rowNote(t)" class="note" :class="{ err: t.status === '失败' || t.status === '取消' }" :title="rowNote(t)">{{ rowNote(t) }}</span>
         <span v-if="acts(t).length" class="acts">
-          <button v-for="a in acts(t)" :key="a" class="act" :data-act="a" :disabled="a === 'cancel' && !!t.pendingCancel" @click="onAct(a, t)">
+          <button v-for="a in acts(t)" :key="a" class="act" :data-act="a" :disabled="(a === 'cancel' && !!t.pendingCancel) || (a === 'clean' && !!t.cleaning)" @click="onAct(a, t)">
             {{ a === 'cancel' ? '取消' : a === 'retry' ? '重试' : a === 'resume' ? '续传' : '清理' }}
           </button>
         </span>
@@ -87,10 +93,15 @@ function onAct(name, t) { emit(name, t) }
       <button v-if="summary.failed" class="copy" @click="emit('copy-failures')">复制失败清单</button>
     </div>
   </div>
+  <div v-else class="queue empty">
+    <div class="qempty">暂无传输记录</div>
+  </div>
 </template>
 
 <style scoped>
-.queue { border-top: 1px solid var(--border); max-height: 140px; overflow: auto; font-family: monospace; font-size: var(--fs-12); color: var(--text-dim); }
+.queue { height: 100%; overflow: auto; font-family: monospace; font-size: var(--fs-12); color: var(--text-dim); }
+.queue.empty { display: flex; align-items: center; justify-content: center; }
+.qempty { color: var(--text-faint); }
 .t { padding: 3px 8px; }
 .row { display: flex; gap: 10px; align-items: center; }
 .name { flex: 1; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

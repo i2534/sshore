@@ -344,6 +344,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 			s.log("检查更新失败：" + msg)
 		}
 		s.mu.Lock()
+		if s.checkSeq != mySeq {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 		s.setLocked(state, msg)
 		s.mu.Unlock()
 		return s.Info(), nil
@@ -361,6 +365,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	if Class(rel.Tag) != KindClean {
 		s.log("更新源返回的 tag 非规范，已拒绝：" + rel.Tag)
 		s.mu.Lock()
+		if s.checkSeq != mySeq {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 		s.info.Latest = rel.Tag
 		s.setLocked(StateCheckFailed, "更新源返回的版本号非规范")
 		s.mu.Unlock()
@@ -374,6 +382,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	// dev/未知版本不参与版本序比较（与 Apply 的 KindDev 分支一致），保持 available。
 	if cur := Class(s.opts.Version); (cur == KindClean || cur == KindDescribe) && Compare(rel.Tag, s.opts.Version) <= 0 {
 		s.mu.Lock()
+		if s.checkSeq != mySeq {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 		s.info.Latest = rel.Tag
 		s.setLocked(StateUpToDate, "")
 		s.mu.Unlock()
@@ -382,6 +394,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 
 	if cfg.Skipped != "" && Base(rel.Tag) == Base(cfg.Skipped) {
 		s.mu.Lock()
+		if s.checkSeq != mySeq {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 		s.info.Latest = rel.Tag
 		s.info.Skipped = true
 		s.info.Notes = rel.Notes
@@ -393,6 +409,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	archive, err := PickArchive(rel, s.opts.Goos, s.opts.Goarch)
 	if err != nil {
 		s.mu.Lock()
+		if s.checkSeq != mySeq {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 		s.info.Latest = rel.Tag
 		s.setLocked(StateNoAsset, err.Error())
 		s.mu.Unlock()
@@ -401,6 +421,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	csAsset, err := PickChecksums(rel)
 	if err != nil {
 		s.mu.Lock()
+		if s.checkSeq != mySeq {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 		s.info.Latest = rel.Tag
 		s.setLocked(StateNoChecksum, err.Error())
 		s.mu.Unlock()
@@ -408,6 +432,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	}
 	if !SameOrigin(src, archive.URL) || !SameOrigin(src, csAsset.URL) {
 		s.mu.Lock()
+		if s.checkSeq != mySeq {
+			s.mu.Unlock()
+			return s.Info(), nil
+		}
 		s.info.Latest = rel.Tag
 		s.setLocked(StateCheckFailed, "下载地址不在受信主机集合内")
 		s.mu.Unlock()
@@ -415,6 +443,10 @@ func (s *Service) Check(ctx context.Context, manual bool) (UpdateInfo, error) {
 	}
 
 	s.mu.Lock()
+	if s.checkSeq != mySeq {
+		s.mu.Unlock()
+		return s.Info(), nil
+	}
 	s.rel = rel
 	s.info.Latest = rel.Tag
 	s.info.Notes = rel.Notes
@@ -459,6 +491,12 @@ func (s *Service) StartDownload(ctx context.Context) error {
 		state := s.info.State
 		s.mu.Unlock()
 		return fmt.Errorf("%w: 当前状态 %s", ErrBusy, state)
+	}
+	// M10：零值 rel（重启恢复/状态被外部置位但未检查）不得进入下载，
+	// 否则 download() 里 PickArchive 会误报「本平台暂无可用包」。
+	if s.rel.Tag == "" {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: 尚未获取到可下载的发布信息，请先重新检查更新", ErrBusy)
 	}
 	// 守卫与置位必须在同一临界区完成：否则两个并发调用都会通过上面的状态检查，
 	// 各自起一个 goroutine、用同一个 .part 互相 O_TRUNC（最终评审 I-1）。

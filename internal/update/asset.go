@@ -16,7 +16,20 @@ func PickArchive(rel Release, goos, goarch string) (Asset, error) {
 		if !strings.HasSuffix(a.Name, suffix) {
 			continue
 		}
-		if !strings.Contains(a.Name, goos) || !strings.Contains(a.Name, goarch) {
+		// M11：按 _/-/. 分词做精确 token 匹配，避免 "arm" 误匹配 "arm64"。
+		tokens := strings.FieldsFunc(a.Name, func(r rune) bool {
+			return r == '_' || r == '-' || r == '.'
+		})
+		hasGoos, hasGoarch := false, false
+		for _, tok := range tokens {
+			if strings.EqualFold(tok, goos) {
+				hasGoos = true
+			}
+			if strings.EqualFold(tok, goarch) {
+				hasGoarch = true
+			}
+		}
+		if !hasGoos || !hasGoarch {
 			continue
 		}
 		return a, nil

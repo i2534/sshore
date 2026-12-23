@@ -32,7 +32,7 @@ func expect(t *testing.T, got, want []string) {
 
 func TestBuildArgsLocal(t *testing.T) {
 	expect(t, BuildArgs(base()),
-		[]string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+		[]string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
 			"-L", "127.0.0.1:5432:127.0.0.1:5432", "prod-db"})
 }
 
@@ -40,7 +40,7 @@ func TestBuildArgsRemote(t *testing.T) {
 	c := base()
 	c.Mode = "remote"
 	expect(t, BuildArgs(c),
-		[]string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+		[]string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
 			"-R", "127.0.0.1:5432:127.0.0.1:5432", "prod-db"})
 }
 
@@ -48,7 +48,7 @@ func TestBuildArgsDynamic(t *testing.T) {
 	c := base()
 	c.Mode = "dynamic"
 	expect(t, BuildArgs(c),
-		[]string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+		[]string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
 			"-D", "127.0.0.1:5432", "prod-db"})
 }
 
@@ -58,7 +58,7 @@ func TestBuildArgsUserAndPort(t *testing.T) {
 	c.User = "bob"
 	c.Port = 2222
 	expect(t, BuildArgs(c),
-		[]string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+		[]string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
 			"-p", "2222", "-l", "bob",
 			"-L", "127.0.0.1:5432:127.0.0.1:5432", "prod-db"})
 }
@@ -77,7 +77,7 @@ func TestBuildArgsProxyJump(t *testing.T) {
 	c := base()
 	c.ProxyJump = "bastion"
 	expect(t, BuildArgs(c),
-		[]string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+		[]string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
 			"-L", "127.0.0.1:5432:127.0.0.1:5432", "-J", "bastion", "prod-db"})
 }
 
@@ -868,11 +868,10 @@ func TestAutoReconnectStableResetAfter60s(t *testing.T) {
 	}
 }
 
-// §7.5 取代窗口：退避等待期间外部 Start 介入 → 条目被替换并 connected；
-// 旧循环被放行后必须经闸门退出——无第三次 spawn，外部进程不得被当作孤儿 Kill。
-func TestRespawnWaitWindowExternalStartSupersedes(t *testing.T) {
+// M14：退避等待期间（StateReconnecting）外部 Start 必须被拒，不得覆盖 entry
+// 或另起循环竞争绑定端口；放行后由原 respawnLoop 完成重连。
+func TestRespawnWaitWindowExternalStartRejected(t *testing.T) {
 	calls := 0
-	var extProc *osutil.Process
 	var mu sync.Mutex
 	hold := make(chan struct{}) // 手控退避等待：制造“卡在等待窗口”的窗口
 	ctrl := NewCtrl(
@@ -890,14 +889,7 @@ func TestRespawnWaitWindowExternalStartSupersedes(t *testing.T) {
 		if n == 1 {
 			return exitProcess(t, 1) // 首启进程立即死亡
 		}
-		p, err := aliveProcess(t) // 第 2 次调用 = 外部 Start 的 spawn
-		if err != nil {
-			return nil, err
-		}
-		mu.Lock()
-		extProc = p
-		mu.Unlock()
-		return p, nil
+		return aliveProcess(t) // 第 2 次调用 = 原 respawnLoop 的重连 spawn
 	}}
 	ctrl.spawner = sp
 
@@ -915,39 +907,32 @@ func TestRespawnWaitWindowExternalStartSupersedes(t *testing.T) {
 	if got := ctrl.State(tr.ID); got != StateReconnecting {
 		t.Fatalf("should be reconnecting, got %s", got)
 	}
-	// 等待窗口内外部 Start 介入：reconnecting 态 proc==nil 不算 live，守卫不拒绝
-	if err := ctrl.Start(tr); err != nil {
-		t.Fatalf("external start during reconnect wait must succeed: %v", err)
+	// M14：reconnecting 视为占用，外部 Start 必须被拒且不触发第二次 spawn。
+	if err := ctrl.Start(tr); err == nil {
+		t.Fatal("Start during reconnecting must be rejected")
+	}
+	if got := ctrl.State(tr.ID); got != StateReconnecting {
+		t.Fatalf("rejected Start must not change state, got %s", got)
+	}
+	mu.Lock()
+	if calls != 1 {
+		mu.Unlock()
+		t.Fatalf("rejected Start must not spawn, calls=%d", calls)
+	}
+	mu.Unlock()
+	close(hold) // 放行旧循环卡住的等待
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && ctrl.State(tr.ID) != StateConnected {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if got := ctrl.State(tr.ID); got != StateConnected {
-		t.Fatalf("external start should be connected, got %s", got)
+		t.Fatalf("respawnLoop should reconnect, got %s", got)
 	}
-	close(hold) // 放行旧循环卡住的等待
-	// 给旧循环留出唤醒并（若 bug）发起第三次 spawn 的时间
-	time.Sleep(200 * time.Millisecond)
 	mu.Lock()
 	c := calls
-	p := extProc
 	mu.Unlock()
-	if p == nil {
-		t.Fatal("external start spawn never happened")
-	}
 	if c != 2 {
-		t.Fatalf("old loop must exit via gate without a third spawn, calls=%d", c)
-	}
-	if got := ctrl.State(tr.ID); got != StateConnected {
-		t.Fatalf("final state should be connected (external entry), got %s", got)
-	}
-	// 无孤儿：外部 Start 的存活进程必须仍活着（Wait 在 500ms 内未关闭）
-	done := make(chan struct{})
-	go func() {
-		p.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		t.Fatal("external start's alive process was killed — must not be treated as orphan")
-	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("exactly one respawn expected, calls=%d", c)
 	}
 }
 
@@ -959,11 +944,104 @@ func TestSSHLineLevel(t *testing.T) {
 		{"Permission denied (publickey)", "error"},
 		{"connect to host x port 22: Connection refused", "error"},
 		{"debug1: client_input_channel_open", "info"},
+		// N1：正常的 debug1 转发信息归 info，失败类归 error。
+		{"debug1: Local connections to 127.0.0.1:5432 forwarded to 127.0.0.1:5432", "info"},
+		{"debug1: Connection to port 5432 forwarding to 127.0.0.1 port 5432 requested", "info"},
+		{"debug1: direct-tcpip: listening port 5432 on 127.0.0.1", "info"},
+		{"debug1: remote forward success for: listen 127.0.0.1:5432", "info"},
+		{"debug1: Authenticated to prod-db ([10.0.0.5]:22) using \"publickey\"", "info"},
+		{"debug1: Connection established", "info"},
+		{"debug1: channel 1: open failed: administratively prohibited", "error"},
+		{"debug1: channel 2: open failed: forwarding failed", "error"},
 	}
 	for _, c := range cases {
 		if got := sshLineLevel(c.line); got != c.want {
 			t.Fatalf("sshLineLevel(%q) = %q, want %q", c.line, got, c.want)
 		}
+	}
+}
+
+// N1：BuildArgs 必须启用 -v（DEBUG1），否则转发内部事件静默。
+func TestBuildArgsEnablesVerbose(t *testing.T) {
+	found := false
+	for _, a := range BuildArgs(base()) {
+		if a == "-v" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("BuildArgs must include -v: %v", BuildArgs(base()))
+	}
+}
+
+// N1：行过滤保留转发内部信息、过滤 kex/算法/配置噪音。
+func TestShouldEmitSSHLine(t *testing.T) {
+	keep := []string{
+		"debug1: Connecting to prod-db [10.0.0.5] port 22.",
+		"debug1: Connection established.",
+		"debug1: Authenticated to prod-db ([10.0.0.5]:22) using \"publickey\".",
+		"debug1: Local connections to 127.0.0.1:5432 forwarded to 127.0.0.1:5432.",
+		"debug1: Connection to port 5432 forwarding to 127.0.0.1 port 5432 requested.",
+		"debug1: direct-tcpip: listening port 5432 on 127.0.0.1",
+		"debug1: remote forward success for: listen 127.0.0.1:5432",
+		"debug1: channel 1: open failed: connect failed",
+		"debug1: channel 1: new [client-session]",
+		"debug1: channel 1: closed",
+		"Warning: untrusted host key",
+		"Connection to prod-db closed.",
+	}
+	for _, line := range keep {
+		if !shouldEmitSSHLine(line) {
+			t.Errorf("should keep %q", line)
+		}
+	}
+	drop := []string{
+		"",
+		"debug1: kex_exchange_identification: banner line",
+		"debug1: Local version: SSH-2.0-OpenSSH_9.6",
+		"debug1: Reading configuration data /home/u/.ssh/config",
+		"debug1: kex: algorithm: curve25519-sha256",
+		"debug1: cipher: aes256-ctr",
+		"debug1: load_hostkeys: fopen /home/u/.ssh/known_hosts: No such file or directory",
+		"debug1: identity file /home/u/.ssh/id_ed25519 type 3",
+		"debug1: Offering public key: RSA SHA256:abc",
+		"debug1: client_input_channel_req: channel 0 request x11",
+	}
+	for _, line := range drop {
+		if shouldEmitSSHLine(line) {
+			t.Errorf("should drop %q", line)
+		}
+	}
+	if got := stripSSHDebugPrefix("debug1: Connection established."); got != "Connection established." {
+		t.Fatalf("stripSSHDebugPrefix = %q", got)
+	}
+}
+
+// N1：spawn 回调应过滤噪音并去掉 debug1: 前缀再发事件。
+func TestSpawnStderrFiltersDebugNoise(t *testing.T) {
+	var emitted []Event
+	sp := &fakeSpawner{startFunc: func(name string, args ...string) (*osutil.Process, error) {
+		return &osutil.Process{}, nil
+	}}
+	ctrl := NewCtrl(sp, func(e Event) { emitted = append(emitted, e) }, nil)
+	tr := base()
+	tr.ListenPort = freePort(t)
+	if err := ctrl.Start(tr); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	before := len(emitted)
+	sp.onLine("debug1: kex: algorithm: curve25519-sha256")
+	sp.onLine("debug1: Local connections to 127.0.0.1:5432 forwarded to 127.0.0.1:5432.")
+	sp.onLine("debug1: channel 1: open failed: connect failed")
+	if len(emitted) != before+2 {
+		t.Fatalf("noise must be filtered, emitted=%+v", emitted)
+	}
+	last := emitted[len(emitted)-2:]
+	if strings.HasPrefix(last[0].Message, "debug1:") || last[0].Level != "info" {
+		t.Fatalf("forward info should be stripped+info: %+v", last[0])
+	}
+	if last[1].Level != "error" {
+		t.Fatalf("channel failure should be error: %+v", last[1])
 	}
 }
 

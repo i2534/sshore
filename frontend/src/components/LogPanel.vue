@@ -15,6 +15,8 @@ const props = defineProps({
   // 视图级过滤作用域（'forward' / 'sync' / 'sftp'）：每个面板独立保存过滤条件，
   // 不再共用全局 filterSource，避免在转发页筛规则后把同步页日志滤空。
   scope: { type: String, default: '' },
+  // 底部 Tab 是否激活（N3）：切回日志 Tab 时强制回到底部；其它视图默认激活。
+  active: { type: Boolean, default: true },
 })
 
 const logStore = useLogStore()
@@ -66,9 +68,18 @@ function scrollToBottom() {
   if (el) el.scrollTop = el.scrollHeight
 }
 
-// 日志数量变化(可见日志)时自动滚到底部(仅当用户停留在底部)。
-watch(() => visibleLogs.value.length, async () => {
+// M18：满 1000 条后 length 恒定，改监听最新一条的引用（每次 push 都是新对象，
+// 即使 splice 掉首条，末条引用仍变化），保证新日志到达时仍能滚动。
+watch(() => visibleLogs.value[visibleLogs.value.length - 1] || null, async () => {
   if (!stick.value) return
+  await nextTick()
+  scrollToBottom()
+})
+
+// 切回日志 Tab 时强制回到底部（N3）。
+watch(() => props.active, async (v) => {
+  if (!v) return
+  stick.value = true
   await nextTick()
   scrollToBottom()
 })

@@ -23,7 +23,7 @@ describe('ContextMenu 菜单项禁用态（spec §5.4）', () => {
     // 既有 `button:hover` 是 (0,2,2) 量级；禁用态 hover 若不显式覆盖，
     // 鼠标划过灰项仍会高亮 —— 与「置灰即不可点」的语义直接冲突。
     expect(css).toMatch(/button:disabled:hover\)\s*\{/)
-    expect(css).toMatch(/button:disabled:hover\)\s*\{[^}]*background:\s*none/)
+    expect(css).toMatch(/button:disabled:hover\)\s*\{[^}]*background:\s*var\(--menu-item-disabled\)/)
   })
 
   it('禁用态写在 :deep() 内（scoped 下不加 :deep 命不中插槽传进来的 button）', () => {

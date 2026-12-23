@@ -115,6 +115,12 @@ func stderrListFailure(stderr, path string) string {
 			strings.Contains(l, "Couldn't ls: \""+path+"\"") {
 			return l
 		}
+		// H6：无权限目录的 OpenSSH 报错形如 remote readdir("<path>"): ... /
+		// remote readdir "<path>" failed / Couldn't read directory: "<path>"。
+		if (strings.Contains(l, "remote readdir") || strings.Contains(l, "Couldn't read directory:")) &&
+			(strings.Contains(l, `"`+path+`"`) || strings.Contains(l, " "+path+" ") || strings.HasSuffix(l, " "+path) || strings.Contains(l, " "+path+":") || strings.Contains(l, " "+path+" failed")) {
+			return l
+		}
 	}
 	return ""
 }

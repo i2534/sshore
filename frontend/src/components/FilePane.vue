@@ -101,17 +101,19 @@ function toggleGroup(key) { posExpanded.value = { ...posExpanded.value, [key]: !
 function onPaneFocusOut(e) {
   if (e && e.relatedTarget && e.currentTarget.contains(e.relatedTarget)) return
   closePos()
+  menuOpen.value = false
 }
 // 点面板内**非弹层**区域就收起：.pane 自身是 tabindex="0"，点文件行 / 列表空白时浏览器
 // 把焦点落到 .pane 上，relatedTarget 就是面板本身 —— 只靠 focusout 判"是否离开子树"会恒为真，
 // position:fixed 的弹层就会长期盖在列表上。弹层内（.pos-wrap）的点击不收起。
 function onPaneMouseDown(e) {
-  if (e.target && e.target.closest && e.target.closest('.pos-wrap')) return
+  if (e.target && e.target.closest && (e.target.closest('.pos-wrap') || e.target.closest('.batch'))) return
   closePos()
+  menuOpen.value = false
 }
 // Esc 清空选中：面板 keydown 先于 SftpView 的 window 处理器冒泡，
 // 在这里同步复位「..」高亮（否则 selKeys 恒为 0，watch 的 n→0 守卫不会触发）。
-function onPaneKeydown(e) { if (e.key === 'Escape') { upActive.value = false; closePos() } }
+function onPaneKeydown(e) { if (e.key === 'Escape') { upActive.value = false; closePos(); menuOpen.value = false } }
 onUnmounted(() => window.removeEventListener('resize', closePos))
 
 // ===== T10 右键触发面（spec §5.2）=====
@@ -277,7 +279,7 @@ function fmtSize(bytes) {
           @drop.prevent="emit('dropon', { item: it, event: $event })"
         >
           <span class="cell-name">
-            <template v-if="hit(it.name)"><span>{{ hit(it.name).pre }}</span><mark>{{ hit(it.name).mid }}</mark><span>{{ hit(it.name).post }}</span></template>
+            <template v-if="hit(it.name)">{{ it.isDir ? '📁' : '📄' }} <span>{{ hit(it.name).pre }}</span><mark>{{ hit(it.name).mid }}</mark><span>{{ hit(it.name).post }}</span></template>
             <template v-else>{{ it.isDir ? '📁' : '📄' }} {{ it.name }}</template>
           </span>
           <span class="cell-size">{{ fmtSize(it.size) }}</span>

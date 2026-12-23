@@ -55,7 +55,14 @@ func main() {
 			// 被丢弃,表现为"启动后自动重连无日志"。延迟 1s 再自动开启,
 			// 保证日志面板已就绪;启动失败仍可通过规则状态圆点反映。
 			go func() {
-				time.Sleep(time.Second)
+				// M12：1 秒内关闭应用时不得在 OnShutdown 之后再拉起子进程。
+				timer := time.NewTimer(time.Second)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+				}
 				_ = app.AutoStartEnabled()
 			}()
 		},

@@ -87,13 +87,13 @@ onUnmounted(() => { clearTimers() })
 /* 父项与子项的按钮形态沿用 ContextMenu.vue 的菜单项规则 —— 必须显式写
    justify-content: flex-start：全局 `button { justify-content: center }` 会把
    「图标 + 文字」整行居中、图标列错位。 */
-.menusub-head { display: flex; justify-content: flex-start; width: 100%; height: auto; align-items: center; gap: 8px; text-align: left; background: none; border: none; padding: 6px 10px; color: var(--text); cursor: pointer; }
-.menusub-head:hover { background: var(--surface-hover); }
+.menusub-head { display: flex; justify-content: flex-start; width: 100%; height: auto; align-items: center; gap: 8px; text-align: left; background: var(--menu-item-edit); border: none; border-radius: 5px; padding: 7px 10px; color: var(--text); cursor: pointer; }
+.menusub-head:hover { background: var(--menu-item-edit-hover); }
 .arrow { margin-left: auto; }
 /* z-index 比 ContextMenu(1000) 高一档：子面板要压在菜单之上。 */
-.menusub-panel { position: fixed; z-index: 1001; min-width: 140px; overflow: auto; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px; padding: 4px; box-shadow: 0 4px 16px rgba(0,0,0,0.4); }
-.menusub-panel button { display: flex; justify-content: flex-start; width: 100%; height: auto; align-items: center; gap: 8px; text-align: left; background: none; border: none; padding: 6px 10px; color: var(--text); cursor: pointer; }
-.menusub-panel button:hover { background: var(--surface-hover); }
-.menusub-panel button:disabled { color: var(--text-faint); cursor: default; }
-.menusub-panel button:disabled:hover { background: none; }
+.menusub-panel { position: fixed; z-index: 1001; min-width: 140px; overflow: auto; background: var(--menu-panel); border: 1px solid var(--border-strong); border-radius: 8px; padding: 6px; box-shadow: 0 4px 16px rgba(0,0,0,0.4); display: flex; flex-direction: column; gap: 4px; }
+.menusub-panel button { display: flex; justify-content: flex-start; width: 100%; height: auto; align-items: center; gap: 8px; text-align: left; background: var(--menu-item-edit); border: none; border-radius: 5px; padding: 7px 10px; color: var(--text); cursor: pointer; }
+.menusub-panel button:hover { background: var(--menu-item-edit-hover); }
+.menusub-panel button:disabled { background: var(--menu-item-disabled); color: var(--text-faint); cursor: default; }
+.menusub-panel button:disabled:hover { background: var(--menu-item-disabled); }
 </style>

@@ -923,6 +923,11 @@ func TestConfirmDeletesStillWorksWhenGateSuspended(t *testing.T) {
 	if err := c.ConfirmDeletes(rule.ID, fp); err != nil {
 		t.Fatalf("阈值臂挂起的批次必须可确认: %v", err)
 	}
+	// H3：确认只入队，删除由 loop 串行执行；手工运行时需显式驱动 loop 消费。
+	if _, err := os.Stat(target); err != nil {
+		t.Fatalf("ConfirmDeletes 返回后不得在调用方 goroutine 直接删除: %v", err)
+	}
+	c.drainConfirmedDeletes(r)
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
 		t.Fatalf("确认后文件应被删除，stat err=%v", err)
 	}

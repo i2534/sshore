@@ -244,7 +244,10 @@ func (g *GoBackend) copyFileToLocal(s *Session, req TransferRequest, remote, loc
 		}
 	}
 	_ = rf.Close()
-	_ = f.Close()
+	// H4：目标文件 Close 错误（延迟落盘 ENOSPC/EIO）不得静默放行提交。
+	if fcerr := f.Close(); fcerr != nil && cerr == nil {
+		return part, done, total, wrapLocalIO(fcerr)
+	}
 	if cerr != nil {
 		return part, done, total, cerr
 	}
@@ -323,7 +326,10 @@ func (g *GoBackend) getNonAtomic(s *Session, remote, local string) (int64, int64
 	}
 	n, cerr := copyStream(f, rf)
 	_ = rf.Close()
-	_ = f.Close()
+	// H4：目标文件 Close 错误不得静默放行。
+	if fcerr := f.Close(); fcerr != nil && cerr == nil {
+		return n, total, wrapLocalIO(fcerr)
+	}
 	if cerr != nil {
 		return n, total, cerr
 	}
@@ -522,6 +528,10 @@ func scanTree(ctx context.Context, s *Session, root string, start time.Time) (fi
 				if len(files)+len(subdirs) > scanHardMaxEntries {
 					return nil, nil, false, &scanHardLimitError{Limit: scanHardMaxEntries, Seen: len(files) + len(subdirs)}
 				}
+				continue
+			}
+			// M4：非符号链接的特殊文件（FIFO/socket/设备）跳过，打开 FIFO 会永久阻塞。
+			if fi.Mode()&os.ModeSymlink == 0 && !fi.Mode().IsRegular() {
 				continue
 			}
 			// H9：符号链接（readdir lstat 语义）不能直接当普通文件塞进 files —— 指向目录的

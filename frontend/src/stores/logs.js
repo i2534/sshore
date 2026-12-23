@@ -3,6 +3,8 @@ import { defineStore } from 'pinia'
 export const useLogStore = defineStore('logs', {
   state: () => ({
     logs: [],
+    // 单调递增序号（M18）：满 cap 后 length 恒定，靠 seq/最新条目引用触发滚动与 Tab 切换
+    seq: 0,
     cap: 1000,
     filterSource: '',
     filterLevel: '',
@@ -28,10 +30,11 @@ export const useLogStore = defineStore('logs', {
   },
   actions: {
     add(evt) {
+      this.seq++
       this.logs.push(evt)
       if (this.logs.length > this.cap) this.logs.splice(0, this.logs.length - this.cap)
     },
-    clear() { this.logs = [] },
+    clear() { this.seq++; this.logs = [] },
     setFilterSource(scope, source) {
       const value = source == null ? '' : String(source)
       if (!scope) { this.filterSource = value; return }

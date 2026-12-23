@@ -252,3 +252,20 @@ describe("设置页排版回归", () => {
     expect(source("./UpdateSection.vue")).toMatch(/\.field > label\[for\]\s*\{[^}]*flex:\s*0 0 84px/s);
   });
 });
+
+describe("createSourceCommitter.cancel（M25 卸载清理）", () => {
+  it("cancel 后待执行落盘不再触发", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const commit = createSourceCommitter(() => { calls++; }, 500);
+      commit();
+      expect(commit.pending()).toBe(true);
+      commit.cancel();
+      expect(commit.pending()).toBe(false);
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+      expect(calls).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+});

@@ -69,8 +69,8 @@ async function run(ev) {
   } catch (e) {
     if (id === 's' + seq) {
       errorText.value = String(e)
-      // 浮层内保留原文（用户看得见），同时上抛给 SftpView 走连接失效复核（统一归口 remoteOpFailed）
-      emit('failed', e)
+      // 仅远端搜索失败才上抛走连接失效复核；本地搜索报错不得触发远端探活（H14）。
+      if (props.scope === 'remote') emit('failed', e)
     }
   } finally {
     if (id === 's' + seq) running.value = false // 过期响应不得清掉新搜索的运行态
@@ -79,6 +79,7 @@ async function run(ev) {
 
 function cancel() {
   SearchCancel('s' + seq)
+  seq++ // 作废在途响应，避免迟到结果覆盖新搜索会话（M19）
   running.value = false
   cancelled.value = true
 }
@@ -101,6 +102,7 @@ watch(() => props.visible, (v) => {
   } else {
     // 关闭即取消：否则远端 BFS 会继续空跑（spec §8.2）。
     SearchCancel('s' + seq)
+    seq++ // 关闭即作废在途响应，重开时旧结果不得覆盖新会话（M19）
     running.value = false
     if (offProgress) { offProgress(); offProgress = null }
   }

@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"io/fs"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -68,27 +69,28 @@ type ruleRuntime struct {
 	rule  config.SyncRule
 	state *StateStore
 
-	mu          sync.Mutex
-	status      string // stopped|connecting|connected|reconnecting|error
-	stats       SyncRuleStat
-	cancel      chan struct{}
-	cancelFn    context.CancelFunc // 取消规则级 ctx（Stop 时调用）
-	ctx         context.Context    // 规则级 ctx：Stop 后 Detect/ScanTree/Transfer 均被取消
-	done        chan struct{}      // loop 退出（或 Start 占位被回滚）后关闭
-	doneOnce    sync.Once
-	stopOnce    sync.Once
-	stopStarted bool // Stop 已被某个调用者接管
-	stopping    bool // Stop 已发起，Start 准备阶段不得再启动 loop
-	src         watch.Source
-	queue       map[string]watch.Kind
-	wake        chan struct{}
-	pendingDel  []string
-	resolved    map[string]Action // UI 裁决、待 loop 执行的下载动作（不重跑 Decide）
-	delFP       string
-	logCount    map[string]int
-	firstRound  bool      // 启动/重连/模式切换后的第一轮：禁止删除
-	blockDels   bool      // 收到 root_gone / overflow：暂停删除直到对账确认
-	stableAt    time.Time // 最近一次进入 connected 的时刻（防抖基准）
+	mu           sync.Mutex
+	status       string // stopped|connecting|connected|reconnecting|error
+	stats        SyncRuleStat
+	cancel       chan struct{}
+	cancelFn     context.CancelFunc // 取消规则级 ctx（Stop 时调用）
+	ctx          context.Context    // 规则级 ctx：Stop 后 Detect/ScanTree/Transfer 均被取消
+	done         chan struct{}      // loop 退出（或 Start 占位被回滚）后关闭
+	doneOnce     sync.Once
+	stopOnce     sync.Once
+	stopStarted  bool // Stop 已被某个调用者接管
+	stopping     bool // Stop 已发起，Start 准备阶段不得再启动 loop
+	src          watch.Source
+	queue        map[string]watch.Kind
+	wake         chan struct{}
+	pendingDel   []string
+	resolved     map[string]Action // UI 裁决、待 loop 执行的下载动作（不重跑 Decide）
+	confirmedDel []string          // 用户已确认的删除批次，待 loop 串行执行（ConfirmDeletes 只入队）
+	delFP        string
+	logCount     map[string]int
+	firstRound   bool      // 启动/重连/模式切换后的第一轮：禁止删除
+	blockDels    bool      // 收到 root_gone / overflow：暂停删除直到对账确认
+	stableAt     time.Time // 最近一次进入 connected 的时刻（防抖基准）
 	// resolvedRoot 是 ~ / ~/... 解析后的远端绝对根（运行期唯一使用的根路径）；
 	// 配置里的 rule.RemotePath 永不改写。受 r.mu 保护。
 	resolvedRoot string
@@ -302,12 +304,20 @@ func (r *ruleRuntime) clearSrc(src watch.Source) {
 	r.mu.Unlock()
 }
 
-// resetForConnection 清空上一代连接残留的事件、UI 裁决与挂起删除：重连后的全量
-// 对账会以远端快照重建基线，旧事件/旧裁决继续执行会与当前远端状态错配。
+// resetForConnection 清空上一代连接残留的事件与挂起删除，但**保留尚未执行的
+// 用户裁决**（r.resolved 及其对应的 r.queue 键）：重连期间用户点过的
+// take_remote/save_as 若被这里丢掉，将永远无法落地（H1 延伸）。
 func (r *ruleRuntime) resetForConnection() {
 	r.mu.Lock()
-	r.queue = map[string]watch.Kind{}
-	r.resolved = map[string]Action{}
+	kept := map[string]watch.Kind{}
+	for rel := range r.resolved {
+		if kind, ok := r.queue[rel]; ok {
+			kept[rel] = kind
+		} else {
+			kept[rel] = watch.KindWrite
+		}
+	}
+	r.queue = kept
 	r.pendingDel = nil
 	r.refreshDeleteFingerprint()
 	r.mu.Unlock()
@@ -320,7 +330,7 @@ func (c *Ctrl) Start(rule config.SyncRule) error {
 	// 状态存储对象先构造（无 IO），但真正的槽位占用必须在**首次临界区**完成：
 	// 否则两个并发 Start 会同时通过存在性检查，后写者覆盖前者的 runtime 并泄漏
 	// 前者的 loop。
-	statePath := path.Join(c.d.StateDir, "sync-"+rule.ID+".json")
+	statePath := filepath.Join(c.d.StateDir, "sync-"+rule.ID+".json")
 	var st *StateStore
 	if RemotePathNeedsHome(rule.RemotePath) {
 		// ~ 规则：远端绝对根要等连接尝试开头调用 Home 才能确定，指纹延迟绑定；
@@ -380,7 +390,23 @@ func (c *Ctrl) Start(rule config.SyncRule) error {
 	}
 	c.emit(rule.ID, "info", "监控启动中")
 	go func() {
-		defer r.closeDone()
+		defer func() {
+			r.closeDone()
+			// Stop 超时保留 c.run[id] 时，loop 延迟退出后须自清理占用态：
+			// 否则旧 loop 已退出但登记永不摘除，直到再次调用 Stop 才恢复。
+			// 正常 Stop 路径已在 waitLoopDone 后摘除，这里靠 == r 守卫幂等。
+			r.mu.Lock()
+			stopping := r.stopping
+			r.mu.Unlock()
+			if !stopping {
+				return
+			}
+			c.mu.Lock()
+			if c.run[rule.ID] == r {
+				delete(c.run, rule.ID)
+			}
+			c.mu.Unlock()
+		}()
 		c.loop(r)
 	}()
 	return nil
@@ -400,8 +426,15 @@ func (c *Ctrl) Stop(id string) error {
 	r.stopping = true
 	if r.stopStarted {
 		// 另一个 Stop 正在执行：等它把 loop 收干净即可（幂等、不重复 emit）。
+		// loop 确认退出后摘除登记；仍超时则保留占用态，避免并发 Start 拉起第二个 loop。
 		r.mu.Unlock()
-		c.waitLoopDone(r)
+		if !c.waitLoopDone(r) {
+			c.mu.Lock()
+			if c.run[id] == r {
+				delete(c.run, id)
+			}
+			c.mu.Unlock()
+		}
 		return nil
 	}
 	r.stopStarted = true
@@ -420,13 +453,15 @@ func (c *Ctrl) Stop(id string) error {
 	if r.state != nil {
 		_ = r.state.Flush()
 	}
-	// 保持运行表登记直到 loop 退出：期间并发 Start 会得到"已在运行"，避免新旧
-	// 两个 loop 同时写状态/本地文件。
-	c.mu.Lock()
-	if c.run[id] == r {
-		delete(c.run, id)
+	// 只有 loop 确认退出才摘除运行表登记；超时则保留 c.run[id]（保持 stopping
+	// 占用态），避免后续 Start 拉起第二个并发 loop 与仍在退出的旧 loop 竞争。
+	if !timedOut {
+		c.mu.Lock()
+		if c.run[id] == r {
+			delete(c.run, id)
+		}
+		c.mu.Unlock()
 	}
-	c.mu.Unlock()
 	if timedOut {
 		c.emit(id, "warn", "停止超时，后台协程仍在退出")
 	} else {
@@ -759,6 +794,8 @@ func (c *Ctrl) consume(r *ruleRuntime, ch <-chan watch.Event) bool {
 		case <-r.wake:
 			// UI 裁决 take_remote/save_as 后唤醒：走同一条去抖路径，不另开传输
 			// （传输只能在规则 goroutine 内串行发生）。
+			// 用户确认的删除也只在此串行执行，绝不在 ConfirmDeletes 的调用方 goroutine 执行。
+			c.drainConfirmedDeletes(r)
 			if !dirty {
 				timer.Reset(300 * time.Millisecond)
 				dirty = true
@@ -779,6 +816,8 @@ const eventRetryDelay = 500 * time.Millisecond
 // drainQueue 取出去抖后的路径集合，补齐远端元信息，逐条决策并串行传输。
 // 返回 true 表示本批因远端元信息补齐失败而未完成，调用方应稍后重试。
 func (c *Ctrl) drainQueue(r *ruleRuntime) bool {
+	// 已确认删除优先在 loop 内串行执行（队列为空时也要处理）。
+	c.drainConfirmedDeletes(r)
 	r.mu.Lock()
 	batch := r.queue
 	r.queue = map[string]watch.Kind{}
@@ -1006,14 +1045,6 @@ func (c *Ctrl) align(r *ruleRuntime) {
 		c.emitThrottled(r, "root", "warn", "远端根路径解析失败，跳过本轮："+rootErr.Error())
 		return
 	}
-	// 全量对账前清空上一代事件/UI 裁决/挂起删除：本轮扫描结果重建基线，旧事件
-	// 继续消费会与快照错配（H3）。
-	r.mu.Lock()
-	r.queue = map[string]watch.Kind{}
-	r.resolved = map[string]Action{}
-	r.pendingDel = nil
-	r.refreshDeleteFingerprint()
-	r.mu.Unlock()
 	snap, err := watch.ScanTree(ctx, c.d.ListMany, r.rule.Host, r.rule.User, root, r.rule.MaxDepth, r.rule.Excludes)
 	if ctx.Err() != nil || r.isCanceled() {
 		return
@@ -1022,6 +1053,8 @@ func (c *Ctrl) align(r *ruleRuntime) {
 		// 本轮不重算清单、也不跑闸门：远端视图不可信。清空挂起删除并作废指纹/
 		// 可确认标记（H2 / 新发现 #5），同时冻结删除直到下一轮完整对账确认——
 		// 否则上一轮遗留的 pendingDel 会被任意文件事件以 CountKnown=false 放行。
+		// 注意：不清空 r.queue / r.resolved —— 尚未消费的用户裁决必须保留到
+		// 下一轮完整对账或 drainQueue 消费（H1）。
 		r.mu.Lock()
 		r.pendingDel = nil
 		r.refreshDeleteFingerprint()
@@ -1037,18 +1070,25 @@ func (c *Ctrl) align(r *ruleRuntime) {
 	var dels []string
 	var changed []string
 	r.state.With(func(d *StateFile) {
+		// 只计算 changed，不预写 Remote*：下载失败/中断时若已把新远端元信息
+		// 落盘，下轮对账会误判"未变"而永久漏同步（C1）。本轮快照经 applyOne
+		// 传入，成功后才由 applyAction 原子提交基线。
+		inConflict := map[string]bool{}
+		for _, cf := range d.Conflicts {
+			inConflict[cf.RelPath] = true
+		}
 		for rel, meta := range snap.Entries {
 			ent := d.Entries[rel]
-			if ent == nil {
-				// 远端新增：登记远端字段（Local 字段留空 ⇒ HasLocal=false）
-				d.Entries[rel] = &Entry{RemoteSize: meta.Size, RemoteMTime: meta.ModTime}
+			switch {
+			case ent == nil:
 				changed = append(changed, rel)
-			} else if ent.RemoteSize != meta.Size || ent.RemoteMTime != meta.ModTime {
-				// **只在远端真的变了时才处理**。原来的写法无条件覆盖 Remote*
-				// 再对全部条目调 applyOne，而 Decide 的"有基线且本地未改"分支
-				// 恒返回 GET —— 结果是每次对账都重下整棵树，且 §7.8 要求的
-				// "本轮快照 vs entries.remote_*" diff 在覆盖后已无从比较。
-				ent.RemoteSize, ent.RemoteMTime = meta.Size, meta.ModTime
+			case ent.RemoteSize != meta.Size || ent.RemoteMTime != meta.ModTime:
+				// 只在远端真的变了时才处理：Decide 的"有基线且本地未改"分支恒返回
+				// GET，无条件处理全部条目会让每次对账都重下整棵树。
+				changed = append(changed, rel)
+			case !ent.HasLocal && !inConflict[rel]:
+				// 未完成条目（此前下载/采纳未成功建立本地基线）：即使远端元信息
+				// 与登记值一致也必须重试；冲突中的条目等用户裁决，不重复处理。
 				changed = append(changed, rel)
 			}
 			r.mu.Lock()
@@ -1100,13 +1140,15 @@ func (c *Ctrl) align(r *ruleRuntime) {
 	r.blockDels = false
 	r.stats.Pending = len(snap.Entries)
 	r.mu.Unlock()
-	_ = r.state.Flush()
-	// 只处理新增/变化的条目；remote_* 已在上面写进 entries，applyOne 从状态里读。
+	// 只处理新增/变化/未完成条目；本轮远端快照随 applyOne 传入，下载成功后
+	// 才提交 Remote*/Local* 基线。下载前不 Flush，避免中断后误判已同步（C1）。
+	// r.queue / r.resolved 刻意保留：尚未消费的用户裁决由 drainQueue 后续执行。
 	for _, rel := range changed {
 		if r.isCanceled() {
 			return
 		}
-		c.applyOne(r, rel, watch.KindWrite, nil)
+		meta := snap.Entries[rel]
+		c.applyOne(r, rel, watch.KindWrite, &Entry{RemoteSize: meta.Size, RemoteMTime: meta.ModTime})
 	}
 	_ = r.state.Flush()
 	if r.isCanceled() {
@@ -1127,9 +1169,9 @@ func (c *Ctrl) alignFile(r *ruleRuntime) {
 		c.emitThrottled(r, "root", "warn", "远端根路径解析失败，跳过本轮："+rootErr.Error())
 		return
 	}
+	// 不清空 r.queue / r.resolved：尚未消费的用户裁决须保留到 drainQueue（H1）。
+	// 单文件规则无镜像删除，pendingDel 恒为空，仍作防御性清理。
 	r.mu.Lock()
-	r.queue = map[string]watch.Kind{}
-	r.resolved = map[string]Action{}
 	r.pendingDel = nil
 	r.refreshDeleteFingerprint()
 	r.mu.Unlock()
@@ -1161,7 +1203,18 @@ func (c *Ctrl) alignFile(r *ruleRuntime) {
 	changed := true
 	r.state.With(func(d *StateFile) {
 		if ent := d.Entries[rel]; ent != nil && ent.RemoteSize == meta.RemoteSize && ent.RemoteMTime == meta.RemoteMTime {
-			changed = false
+			// 远端未变且已建立本地基线 ⇒ 跳过；未完成（!HasLocal）且不在冲突
+			// 中的条目仍须重试，否则下载失败后会永久漏同步（C1）。
+			if ent.HasLocal {
+				changed = false
+			} else {
+				for _, cf := range d.Conflicts {
+					if cf.RelPath == rel {
+						changed = false
+						break
+					}
+				}
+			}
 		}
 	})
 	if changed {
@@ -1200,19 +1253,19 @@ func (c *Ctrl) applyAction(r *ruleRuntime, rel string, kind watch.Kind, remote *
 	// 在 state 锁内复制条目快照。**绝不把 *Entry 指针带出锁外**：UI 的
 	// ResolveConflict(keep_local) 会在 With 内改同一 *Entry 的 Remote*/Local*，
 	// 引擎锁外读字段会构成数据竞争（-race 可复现）。
+	// C1：绝不在此预写 d.Entries[rel].Remote*。snap 是局部副本（已登记条目叠加
+	// 本轮远端元信息）仅供 Decide 使用；只有 ActionGet / ActionAdopt 成功后才
+	// 在各自分支原子提交 Remote* 与 Local* 基线，下载失败/中断不留假基线。
 	var orig, snap Entry
 	hadEntry := false
 	r.state.With(func(d *StateFile) {
 		if e, ok := d.Entries[rel]; ok {
 			orig = *e
 			hadEntry = true
-			if remote != nil {
-				// 保持旧行为：远端元信息一旦取回就登记进条目（后续冲突/决策读）。
-				e.RemoteSize, e.RemoteMTime = remote.RemoteSize, remote.RemoteMTime
-			}
 			snap = *e
-		} else if remote != nil {
-			snap = *remote
+		}
+		if remote != nil {
+			snap.RemoteSize, snap.RemoteMTime = remote.RemoteSize, remote.RemoteMTime
 		}
 	})
 	// H3：远端元信息仍存在时，删除事件必须按写入处理（删除后立即重建、
@@ -1289,7 +1342,7 @@ func (c *Ctrl) applyAction(r *ruleRuntime, rel string, kind watch.Kind, remote *
 			r.state.With(func(d *StateFile) {
 				r.clearPathIssues(d, rel)
 			})
-			c.emit(r.rule.ID, "info", "远端副本已另存为 "+path.Base(target))
+			c.emit(r.rule.ID, "info", "远端副本已另存为 "+filepath.Base(target))
 			return
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
@@ -1386,9 +1439,15 @@ func (c *Ctrl) maybeDelete(r *ruleRuntime, curCount int, scanComplete ...bool) {
 	})
 	if !res.Allowed {
 		r.mu.Lock()
-		// 只有"数量阈值挂起"才是用户可确认的批次；其余硬拒绝臂显式清回 false，
-		// 否则上一轮遗留的 true 会让卡片错误地提供确认入口（FIX 2a）。
-		r.stats.DeleteNeedsConfirm = res.NeedsConfirm
+		if !res.NeedsConfirm {
+			// 硬拒绝：清空 pendingDel 并刷新指纹（H2）。否则 pendingDel 残留会让
+			// drainQueue 的 priorPending 恒 >=1，事件路径删除永久卡死。
+			r.pendingDel = nil
+			r.refreshDeleteFingerprint()
+		} else {
+			// 只有"数量阈值挂起"才是用户可确认的批次，保留清单与指纹等待确认。
+			r.stats.DeleteNeedsConfirm = true
+		}
 		r.mu.Unlock()
 		if res.NeedsConfirm {
 			c.emit(r.rule.ID, "warn", fmt.Sprintf("本轮待删 %d 个文件，已挂起等待确认", pending))
@@ -1412,6 +1471,10 @@ func (c *Ctrl) maybeDelete(r *ruleRuntime, curCount int, scanComplete ...bool) {
 // 本地被改过的一律保留（与事件路径 Decide 的语义对齐）。
 func (c *Ctrl) executeDeletes(r *ruleRuntime, batch []string) {
 	for _, rel := range batch {
+		// 每次删除前检查取消：Stop / 重连后已确认批次不得继续删本地文件（H3）。
+		if r.isCanceled() {
+			return
+		}
 		local, err := LocalTarget(r.rule.LocalPath, rel)
 		if err != nil {
 			continue
@@ -1547,9 +1610,29 @@ func (c *Ctrl) ConfirmDeletes(id, fingerprint string) error {
 	final := append([]string{}, r.pendingDel...)
 	r.pendingDel = nil
 	r.refreshDeleteFingerprint()
+	// H3：只把确认批次挂到运行时并唤醒 loop 串行执行，绝不在调用方 goroutine
+	// 直接执行 executeDeletes（与 loop 传输 / Stop 并发竞争）。
+	r.confirmedDel = append(r.confirmedDel, final...)
 	r.mu.Unlock()
-	c.executeDeletes(r, final)
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 	return nil
+}
+
+// drainConfirmedDeletes 在 loop goroutine 内取出并执行已确认的删除批次。
+// 每次删除前 executeDeletes 都会检查 r.isCanceled()。
+func (c *Ctrl) drainConfirmedDeletes(r *ruleRuntime) {
+	r.mu.Lock()
+	if len(r.confirmedDel) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	batch := append([]string{}, r.confirmedDel...)
+	r.confirmedDel = nil
+	r.mu.Unlock()
+	c.executeDeletes(r, batch)
 }
 
 // RetryFailed 把状态文件里记录的失败项重新入队并唤醒 loop goroutine。

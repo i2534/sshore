@@ -21,8 +21,8 @@ describe('日志分隔条接线不变量', () => {
   it('高度只由内联 :style 提供，CSS 不再写死 140px（仅会话内记忆，无持久化）', () => {
     expect(sftp).toContain('const logHeight = ref(LOG_DEFAULT_H)')
     expect(sftp).toContain(":style=\"{ height: logHeight + 'px' }\"")
-    expect(sftp).toMatch(/\.logpane\s*\{[^}]*flex:\s*none/)
-    expect(sftp).not.toMatch(/\.logpane\s*\{[^}]*height:\s*140px/)
+    expect(sftp).toMatch(/\.bottompane\s*\{[^}]*flex:\s*none/)
+    expect(sftp).not.toMatch(/\.bottompane\s*\{[^}]*height:\s*140px/)
     expect(sftp).not.toContain('localStorage')
   })
 

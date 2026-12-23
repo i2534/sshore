@@ -151,6 +151,11 @@ func parseModTime(rest string) string {
 	if strings.Contains(third, ":") {
 		year = time.Now().Year()
 		clock = third
+		// L6：跨年时（如 1 月列出去年 12 月文件）按当前年算会落到未来，
+		// 超过 now+24h 说明应为上一年。
+		if parsed, perr := time.Parse("2006-01-02 15:04", fmt.Sprintf("%04d-%02d-%02d %s", year, mon, day, clock)); perr == nil && parsed.After(time.Now().Add(24*time.Hour)) {
+			year--
+		}
 	} else {
 		year, _ = strconv.Atoi(third)
 	}

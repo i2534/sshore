@@ -98,10 +98,24 @@ func (c *BatchBackend) run(host, user string, batch []byte) (osutil.Outcome, err
 // socket 名形如 cm-<host>+<user>.sock，从文件名反解不出 host，因此改为遍历
 // 内存中的 host→user 映射；随后仍清掉整个 control 目录。
 func (c *BatchBackend) CloseAll() {
+	// L5：Windows 无 ControlMaster，清理 active 后直接返回，不跑 ssh -O exit。
+	// Unix：快照 users 后在锁外执行 disconnectLocked，避免持锁跑外部命令。
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	if isWindows {
+		c.active = map[string]bool{}
+		c.users = map[string]string{}
+		c.mu.Unlock()
+		return
+	}
+	type hu struct{ host, user string }
+	var targets []hu
 	for host, user := range c.users {
-		_ = c.disconnectLocked(host, user)
+		targets = append(targets, hu{host, user})
+	}
+	c.users = map[string]string{}
+	c.mu.Unlock()
+	for _, t := range targets {
+		_ = c.disconnectLocked(t.host, t.user)
 	}
 	_ = os.RemoveAll(sshconn.ControlDir())
 }
@@ -187,8 +201,8 @@ func (c *BatchBackend) Disconnect(host string) error {
 	return c.disconnectLocked(host, c.users[host])
 }
 
-// disconnectLocked 需在持有 c.mu 时调用；user 由调用方传入（map 读在锁内完成），
-// 不能在此调用 userFor，否则会重复加锁。
+// disconnectLocked 由调用方传入 user（map 读在锁内完成）；CloseAll 在锁外调用它，
+// Disconnect 在持锁时调用 —— 本函数自身不访问 c.mu，可在锁内外安全调用。
 func (c *BatchBackend) disconnectLocked(host, user string) error {
 	cp := c.controlPathFor(host, user)
 	out, err := c.runner("ssh", "-O", "exit", "-o", "ControlPath="+cp, "-o", "ConnectTimeout=10", host)
@@ -833,20 +847,28 @@ func (c *BatchBackend) Remove(host, user, path string) error {
 //  3. 路径含 glob 元字符（* ? [）→ 直接拒绝：sftp 会对参数做远端 glob 展开，可能删错文件。
 //
 // 失败语义：部分删除不回滚，错误里带上远端原文。
-func (c *BatchBackend) RemoveRecursive(host, user, remotePath string) error {
-	// M4：先 path.Clean 再判定根/相对根，堵住 "//"、"/."、"/tmp/.." 等规范化后为根的绕过；
-	// 拒绝空、.、..、根以及 "../..." 逃逸路径。后续一切操作只用 clean 后的路径。
-	// 任何原始路径分量里出现 ".." 都直接拒绝（即使 path.Clean 后落在根内，如 "/../x"），
-	// 避免调用方靠 .. 绕过规范化直觉做范围外动作。
+// validateRemoveRecursiveTarget 是两个后端共用的递归删除路径校验（M5）：
+// 先 path.Clean 再判定根/相对根，堵住 "//"、"/."、"/tmp/.." 等规范化后为根的绕过；
+// 拒绝空、.、..、根以及 "../..." 逃逸路径。任何原始路径分量里出现 ".." 都直接拒绝
+// （即使 path.Clean 后落在根内，如 "/../x"）。返回 clean 后的路径，后续操作只用它。
+func validateRemoveRecursiveTarget(remotePath string) (string, error) {
 	for _, comp := range strings.Split(remotePath, "/") {
 		if comp == ".." {
-			return fmt.Errorf("拒绝递归删除含 .. 的路径: %q", remotePath)
+			return "", fmt.Errorf("拒绝递归删除含 .. 的路径: %q", remotePath)
 		}
 	}
 	clean := path.Clean(remotePath)
 	if remotePath == "" || clean == "" || clean == "." || clean == ".." || clean == "/" ||
 		strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/../") {
-		return fmt.Errorf("拒绝递归删除根路径: %q", remotePath)
+		return "", fmt.Errorf("拒绝递归删除根路径: %q", remotePath)
+	}
+	return clean, nil
+}
+
+func (c *BatchBackend) RemoveRecursive(host, user, remotePath string) error {
+	clean, err := validateRemoveRecursiveTarget(remotePath)
+	if err != nil {
+		return err
 	}
 	if strings.ContainsAny(clean, "*?[") {
 		return fmt.Errorf("路径含通配符 %s，暂不支持递归删除（避免远端 glob 误删）", remotePath)

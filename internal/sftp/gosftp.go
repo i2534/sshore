@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -86,8 +88,9 @@ type GoBackend struct {
 	emit forward.EmitFunc
 	sel  TransportSelector
 
+	journalMu  sync.Mutex   // L7：保护 journalDir 写与 journal 替换
 	journalDir string       // Task 8：journal 目录（app 用 stateDir() 注入）
-	journal    *swapJournal // Task 8：backup-swap 崩溃恢复
+	journal    atomic.Pointer[swapJournal] // L7：atomic 读写，消除 SetJournalDir 与并发传输/恢复的数据竞争
 
 	regMu sync.Mutex // Task 10：id → 在飞传输条目（取消用）
 	reg   map[string]*regEntry
@@ -248,12 +251,14 @@ func (g *GoBackend) Capabilities(host, user string) (bool, error) {
 // dir=="" 表示不做崩溃恢复（journal=nil）：commitRemote 仍会 backup-swap + 回滚，
 // 只是不落 journal。由 Ctrl.SetJournalDir 在 GoBackend 懒构造前后统一转发。
 func (g *GoBackend) SetJournalDir(dir string) {
+	g.journalMu.Lock()
+	defer g.journalMu.Unlock()
 	g.journalDir = dir
 	if dir == "" {
-		g.journal = nil
+		g.journal.Store(nil)
 		return
 	}
-	g.journal = newSwapJournal(dir)
+	g.journal.Store(newSwapJournal(dir))
 }
 
 // warnf 发一条 warn 级 SFTP 日志（SourceType=sftp, SourceID=host）。emit 为 nil（测试/
@@ -293,11 +298,18 @@ func (g *GoBackend) Home(host, user string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer g.pool.Release(s, true)
+	reusable := true
+	defer func() { g.pool.Release(s, reusable) }()
 	if s.Conn == nil {
+		reusable = false
 		return "", &TransferError{Op: "sftp pwd", Host: host, Err: errors.New("会话没有 SFTP 连接")}
 	}
-	return s.Conn.Getwd()
+	wd, err := s.Conn.Getwd()
+	if err != nil {
+		reusable = false
+		return "", err
+	}
+	return wd, nil
 }
 
 func (g *GoBackend) List(host, user, path string) ([]Item, error) {
@@ -350,6 +362,12 @@ func (g *GoBackend) ListMany(host, user string, paths []string) (map[string][]It
 	for _, p := range paths {
 		infos, err := s.Conn.ReadDirContext(context.Background(), p)
 		if err != nil {
+			// H5：底层传输/连接错误（非 *sftp.StatusError）立即判死会话并返回，
+			// 不吞错 continue 归还死会话。
+			if isTransportError(err) {
+				reusable = false
+				return nil, &TransferError{Op: "sftp ls", Host: host, Path: p, Err: err, RemoteMsg: s.Proc.StderrText()}
+			}
 			// 单文件路径：OPENDIR 对文件必败（ENOTDIR），但文件本身可能存在——
 			// 单文件同步规则（alignFile）依赖 ListMany 返回文件自身的元信息。
 			// 回退 Stat：成功且非目录 ⇒ 单条条目；Stat 也失败才保持「缺席 = 未知」。
@@ -357,6 +375,9 @@ func (g *GoBackend) ListMany(host, user string, paths []string) (map[string][]It
 			// 既有「缺席」语义逐字不变（2026-12-11 真机报告：单文件规则恒报缺失）。
 			if fi, serr := s.Conn.Stat(p); serr == nil && !fi.IsDir() {
 				res[p] = []Item{itemFrom(fi.Name(), fi.Size(), false, fi.Mode(), fi.ModTime())}
+			} else if serr != nil && isTransportError(serr) {
+				reusable = false
+				return nil, &TransferError{Op: "sftp ls", Host: host, Path: p, Err: serr, RemoteMsg: s.Proc.StderrText()}
 			}
 			continue
 		}
@@ -370,6 +391,25 @@ func (g *GoBackend) ListMany(host, user string, paths []string) (map[string][]It
 		res[p] = items
 	}
 	return res, nil
+}
+
+// isTransportError 判底层传输/连接错误（H5）：pkg/sftp 会把 *StatusError 归一化为
+// os.ErrNotExist / os.ErrPermission 等标准错误，这些与 StatusError 本身都是远端对
+// 单路径的正常拒绝（缺席语义）；其余错误（EOF、连接丢失、closed pipe 等）说明
+// 会话已死，必须丢弃并上报，不得吞错归还死会话。
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var se *sftp.StatusError
+	if errors.As(err, &se) {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.ENOTDIR) {
+		return false
+	}
+	return true
 }
 
 // Get/GetTree/Put/PutTree 是 GoBackend 的正文方法（后续 task 填充）。
@@ -794,6 +834,10 @@ func (g *GoBackend) Put(req TransferRequest, report func(Progress)) error {
 		// 本地源不存在/不可读：在建会话之前失败，且是本地错误（不附远端 stderr）。
 		return &TransferError{Op: "sftp put", Path: req.Local, Err: err}
 	}
+	// M4：拒绝本地非普通文件（FIFO/目录/设备），在 AcquireTransfer 之前失败。
+	if !st.Mode().IsRegular() {
+		return &TransferError{Op: "sftp put", Path: req.Local, Err: wrapLocalIO(fmt.Errorf("本地源不是普通文件: %q", req.Local))}
+	}
 	total := st.Size()
 	// 本地源指纹（Task 11 续传用）：与 total 一起记录在远端 .part 上。
 	srcMtime := st.ModTime()
@@ -846,7 +890,7 @@ func (g *GoBackend) Put(req TransferRequest, report func(Progress)) error {
 			req.Resume, req.ResumeOffset = false, 0
 		case resumeCommit:
 			// 远端 .part 已完整（== 本地源大小且指纹相符）：直接提交，绝不「续传 0 字节」。
-			if err := commitRemote(s, hasPosix, req.PartPath, req.Remote, g.journal, func(f string, a ...any) { g.warnf(s.Host, f, a...) }); err != nil {
+			if err := commitRemote(s, hasPosix, req.PartPath, req.Remote, g.journal.Load(), func(f string, a ...any) { g.warnf(s.Host, f, a...) }); err != nil {
 				var remoteMsg string
 				if isRemoteError(err) {
 					remoteMsg = s.Proc.StderrText()
@@ -948,7 +992,8 @@ func (g *GoBackend) Put(req TransferRequest, report func(Progress)) error {
 	if st, serr := wf.Stat(); serr == nil {
 		written = st.Size()
 	}
-	_ = wf.Close()
+	// H4：远端目标 Close 错误（SSH_FXP_CLOSE 延迟落盘失败）不得静默放行提交。
+	wfCloseErr := wf.Close()
 	_ = lf.Close()
 	// PartPath 契约（Task 17 修复轮 2）：失败帧必须填**保留下来、可续传的远端 .part**
 	// （与返回的 te.PartPath 同一语义），绝不填已提交目标 req.Remote —— 那是成功帧的语义。
@@ -964,11 +1009,15 @@ func (g *GoBackend) Put(req TransferRequest, report func(Progress)) error {
 		failFrame()
 		return putCopyError(req, part, cerr, s.Proc.StderrText())
 	}
+	if wfCloseErr != nil {
+		failFrame()
+		return &TransferError{Op: "sftp put", Host: req.Host, Path: req.Remote, PartPath: part, Err: wfCloseErr, RemoteMsg: s.Proc.StderrText()}
+	}
 	if decideCommit(n+offset, total) != commitOK {
 		failFrame()
 		return &TransferError{Op: "sftp put", Path: req.Remote, PartPath: part, Err: shortReadError(n+offset, total, part)}
 	}
-	if err := commitRemote(s, hasPosix, part, req.Remote, g.journal, func(f string, a ...any) { g.warnf(s.Host, f, a...) }); err != nil {
+	if err := commitRemote(s, hasPosix, part, req.Remote, g.journal.Load(), func(f string, a ...any) { g.warnf(s.Host, f, a...) }); err != nil {
 		// 提交失败：只有真正的远端失败才附 stderr；.part 仍在（提交没成功）⇒ 如实给出锚点。
 		var remoteMsg string
 		if isRemoteError(err) {
@@ -1025,20 +1074,25 @@ func (g *GoBackend) putNonAtomic(s *Session, req TransferRequest, total int64, r
 	if err != nil {
 		return &TransferError{Op: "sftp put", Path: req.Local, Err: wrapLocalIO(err)}
 	}
-	defer func() { _ = lf.Close() }()
 	wf, err := s.Conn.OpenFile(req.Remote, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
+		_ = lf.Close()
 		return &TransferError{Op: "sftp put", Host: req.Host, Path: req.Remote, Err: err, RemoteMsg: s.Proc.StderrText()}
 	}
-	defer func() { _ = wf.Close() }()
 
 	em := newProgressEmitter(req.ID, report)
 	cr := &countingReader{r: lf, e: em, p: Progress{Host: req.Host, Direction: DirUpload, Name: req.Remote, PartPath: req.Remote, Total: total, Phase: PhaseTransfer}}
 	em.send(cr.p, true)
 	n, cerr := copyStream(wf, cr)
+	// H4：显式 Close 并检查远端目标 Close 错误，不得用 defer 丢弃。
+	wfCloseErr := wf.Close()
+	_ = lf.Close()
 	if cerr != nil {
 		// legacy 面没有我方 .part：PartPath 必须为空（Task 7 同款契约，绝不把直写目标当锚点）。
 		return putCopyError(req, "", cerr, s.Proc.StderrText())
+	}
+	if wfCloseErr != nil {
+		return &TransferError{Op: "sftp put", Host: req.Host, Path: req.Remote, Err: wfCloseErr, RemoteMsg: s.Proc.StderrText()}
 	}
 	if decideCommit(n, total) != commitOK {
 		return &TransferError{Op: "sftp put", Host: req.Host, Path: req.Remote, Err: shortReadError(n, total, "")}
@@ -1459,7 +1513,8 @@ func (g *GoBackend) putFileAtomic(s *Session, req TransferRequest, local, remote
 	cr := &countingReader{r: lf, e: em, p: Progress{Host: req.Host, Direction: DirUpload, Name: remote, PartPath: part, Total: total, Phase: PhaseTransfer}}
 	em.send(cr.p, true)
 	n, cerr := copyStream(wf, cr)
-	_ = wf.Close()
+	// H4：远端目标 Close 错误不得静默放行提交。
+	wfCloseErr := wf.Close()
 	_ = lf.Close()
 	if cerr != nil {
 		var remoteMsg string
@@ -1468,11 +1523,14 @@ func (g *GoBackend) putFileAtomic(s *Session, req TransferRequest, local, remote
 		}
 		return total, &TransferError{Op: op, Host: req.Host, Path: remote, PartPath: part, Err: cerr, RemoteMsg: remoteMsg}
 	}
+	if wfCloseErr != nil {
+		return total, &TransferError{Op: op, Host: req.Host, Path: remote, PartPath: part, Err: wfCloseErr, RemoteMsg: s.Proc.StderrText()}
+	}
 	if decideCommit(n, total) != commitOK {
 		// 唯一提交前置：少传/多传都保留 .part、绝不提交（R13/约束 4）。
 		return total, &TransferError{Op: op, Path: remote, PartPath: part, Err: shortReadError(n, total, part)}
 	}
-	if err := commitRemote(s, hasPosix, part, remote, g.journal, func(f string, a ...any) { g.warnf(s.Host, f, a...) }); err != nil {
+	if err := commitRemote(s, hasPosix, part, remote, g.journal.Load(), func(f string, a ...any) { g.warnf(s.Host, f, a...) }); err != nil {
 		var remoteMsg string
 		if isRemoteError(err) {
 			remoteMsg = s.Proc.StderrText()
@@ -1541,10 +1599,12 @@ func (g *GoBackend) RemoveRecursive(host, user, remotePath string) error {
 	if err := validateHostAlias(host); err != nil {
 		return err
 	}
-	clean := path.Clean(remotePath)
-	if remotePath == "" || remotePath == "/" || clean == "." || clean == ".." || clean == "/" {
-		return fmt.Errorf("拒绝递归删除根路径: %q", remotePath)
+	// M5：与 BatchBackend 共享 .. 分量防护。
+	clean, err := validateRemoveRecursiveTarget(remotePath)
+	if err != nil {
+		return err
 	}
+	remotePath = clean
 	s, err := g.pool.AcquireList(context.Background(), host, user)
 	if err != nil {
 		return err
@@ -2628,10 +2688,11 @@ func (p connRecoverProbe) close()                   {}
 // 与这次在飞提交竞争。下面的文件系统探测（而不是「见条目就回滚」）正是在这种竞态下把破坏面
 // 压到最小的收敛规则，但它**不能消除**竞态 —— 消除它就得放弃有界退出，取舍见 CloseAll 注释。
 func (g *GoBackend) RecoverSwaps() (int, error) {
-	if g.journal == nil {
+	j := g.journal.Load()
+	if j == nil {
 		return 0, nil
 	}
-	entries := g.journal.Recover()
+	entries := j.Recover()
 	if len(entries) == 0 {
 		return 0, nil
 	}
@@ -2671,7 +2732,7 @@ func (g *GoBackend) RecoverSwaps() (int, error) {
 		for _, e := range group {
 			// 单条目决策表抽成 recoverSwapEntry（S1：commitRemote 的 Begin 前守卫复用同一逻辑）。
 			// 失败已在 helper 内 warn 并保留条目，这里只跳过；成功才计数。
-			if err := recoverSwapEntry(sess, g.journal, e, func(f string, a ...any) { g.warnf(host, f, a...) }); err != nil {
+			if err := recoverSwapEntry(sess, j, e, func(f string, a ...any) { g.warnf(host, f, a...) }); err != nil {
 				continue
 			}
 			n++

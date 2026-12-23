@@ -1,6 +1,7 @@
 package forward
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -42,8 +43,8 @@ func TestStartNoResurrectionAfterStopDuringSpawn(t *testing.T) {
 	tr := base()
 	tr.ID = "s1"
 	tr.ListenPort = freePort(t)
-	if err := ctrl.Start(tr); err != nil {
-		t.Fatalf("start: %v", err)
+	if err := ctrl.Start(tr); !errors.Is(err, ErrStartCancelled) {
+		t.Fatalf("spawn 期间 Stop 后 Start 应返回 ErrStartCancelled, got %v", err)
 	}
 	// 给可能错误的“复活写入”留出暴露时间
 	time.Sleep(100 * time.Millisecond)
@@ -99,8 +100,8 @@ func TestStartNoResurrectionAfterShutdownDuringSpawn(t *testing.T) {
 	tr := base()
 	tr.ID = "s2"
 	tr.ListenPort = freePort(t)
-	if err := ctrl.Start(tr); err != nil {
-		t.Fatalf("start: %v", err)
+	if err := ctrl.Start(tr); !errors.Is(err, ErrStartCancelled) {
+		t.Fatalf("spawn 期间 OnShutdown 后 Start 应返回 ErrStartCancelled, got %v", err)
 	}
 	time.Sleep(100 * time.Millisecond)
 	if got := ctrl.State(tr.ID); got != StateStopped {

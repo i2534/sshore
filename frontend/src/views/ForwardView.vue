@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
 import { ListTunnels, ListHosts, CreateTunnel, UpdateTunnel, DeleteTunnel, ImportCommand, TunnelStates } from '../../wailsjs/go/main/App'
 import RuleCard from '../components/RuleCard.vue'
 import LogPanel from '../components/LogPanel.vue'
@@ -52,6 +52,7 @@ async function refresh() {
   try {
     tunnels.value = (await ListTunnels()) || []
     states.value = (await TunnelStates()) || {}
+    loadError.value = ''
   } catch (e) { loadError.value = String(e) }
 }
 async function loadHosts() {
@@ -103,7 +104,8 @@ onMounted(async () => { await loadHosts(); await refresh() })
 // 本地 RuleCard 错误日志无 source_type（source_id==='rule'），被此过滤自然跳过。
 let unsubLogs = null
 let refreshTimer = null
-onMounted(() => {
+onActivated(() => {
+  if (unsubLogs) unsubLogs()
   unsubLogs = logStore.$subscribe((mutation, state) => {
     const logs = state.logs
     const last = logs[logs.length - 1]
@@ -112,8 +114,12 @@ onMounted(() => {
     refreshTimer = setTimeout(refresh, 300)
   })
 })
+onDeactivated(() => {
+  if (unsubLogs) { unsubLogs(); unsubLogs = null }
+  clearTimeout(refreshTimer)
+})
 onUnmounted(() => {
-  if (unsubLogs) unsubLogs()
+  if (unsubLogs) { unsubLogs(); unsubLogs = null }
   clearTimeout(refreshTimer)
 })
 </script>

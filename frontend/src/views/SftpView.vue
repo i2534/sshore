@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
 import { ListHosts, SftpList, SftpGet, SftpGetDir, SftpPut, SftpPutRecursive, SftpRemoveRecursive, SftpMove, SftpRemove, SftpMkdir, SftpRename, SftpConnect, SftpDisconnect, SftpConnected, SftpProbe, SftpTransferCancel, ListLocal, DeleteLocal, MkdirLocal, RenameLocal, StatLocal, PickLocalFile, CopyLocal, StatPaths, Cwd, SftpHome, ClipboardFileSupport, ClipboardTempDir, CopyFilesToClipboard } from '../../wailsjs/go/main/App'
 import { useLogStore } from '../stores/logs'
 import { useLocationsStore } from '../stores/locations'
@@ -26,6 +26,7 @@ import { setSystemDropHandler } from '../utils/systemDrop'
 import { EventsOn } from '../../wailsjs/runtime/runtime'
 import { resolvePathInput, REMOTE_HOME } from '../utils/pathbar'
 import { resolveRemoteTarget } from '../utils/remotepath'
+import { BOTTOM_TAB_DEBOUNCE_MS, shouldReplacePending, isTransferSummaryLog } from '../utils/bottomtab'
 // 说明：StatPaths / CopyLocal / SftpMove / ListLocal / RenameLocal 已在既有 import 行里，
 // 这里**不重复声明**（重复 import 同名标识符会让 vite build 直接 SyntaxError）。
 
@@ -72,6 +73,41 @@ const pendingHome = ref(false)
 
 const transfers = ref([])
 
+// —— N3：传输 / 日志合并到底部同一 Tab 面板 ——
+const bottomTab = ref('transfer')
+let bottomTabTimer = null
+let pendingBottomTab = null
+function requestBottomTab(tab) {
+  const incoming = { tab }
+  if (!shouldReplacePending(pendingBottomTab, incoming)) return
+  pendingBottomTab = incoming
+  if (bottomTabTimer !== null) clearTimeout(bottomTabTimer)
+  bottomTabTimer = setTimeout(() => {
+    bottomTabTimer = null
+    if (pendingBottomTab) { bottomTab.value = pendingBottomTab.tab; pendingBottomTab = null }
+  }, BOTTOM_TAB_DEBOUNCE_MS)
+}
+function selectBottomTab(tab) {
+  if (bottomTabTimer !== null) { clearTimeout(bottomTabTimer); bottomTabTimer = null }
+  pendingBottomTab = null
+  bottomTab.value = tab
+}
+function cancelPendingBottomTab() {
+  if (bottomTabTimer !== null) { clearTimeout(bottomTabTimer); bottomTabTimer = null }
+  pendingBottomTab = null
+}
+const runningTransferCount = computed(() => transfers.value.filter((t) => t.status === '处理中').length)
+const failedTransferCount = computed(() => transfers.value.filter((t) => t.status === '失败').length)
+// 新传输项入队即切到传输 Tab（进度活动由 onTransferProgress 触发）。
+watch(() => transfers.value.length, () => requestBottomTab('transfer'))
+// 新 SFTP 日志到达切到日志 Tab：传输进行中或传输汇总日志不抢占传输 Tab，避免两 Tab 闪烁。
+watch(() => logStore.seq, () => {
+  if (runningTransferCount.value) return
+  const last = logStore.logs[logStore.logs.length - 1]
+  if (last && isTransferSummaryLog(last.message)) return
+  requestBottomTab('log')
+})
+
 // 面板不显示我们自己的临时文件（.sshore-sftppart-*，含 backup 名）。
 // 隐藏而不是删除：列表刷新后仍在，选中/删除等动作够不到它们。
 const visibleRemoteItems = computed(() => (remoteItems.value || []).filter((it) => !isInternalTempName(it.name)))
@@ -84,6 +120,7 @@ let offProgress = null
 // 事件按 id 落到队列项，并把 PartPath 存进该项 —— 续传/清理都靠这个锚点。
 function onTransferProgress(frame) {
   applyProgress(transfers.value, frame) // transfers 是 ref([])，内部 mutate 即可触发重绘
+  requestBottomTab('transfer')
 }
 
 // 单文件/目录项的实际派发：runBatch 与「重试」共用。
@@ -183,7 +220,8 @@ async function resumeItem(rec) {
 
 // 清理：立即删掉该项的 .part（对 7 天崩溃清理窗口的补偿，D14）。失败只提示、不抛。
 async function cleanItem(rec) {
-  if (!rec || !rec.partPath) return
+  if (!rec || !rec.partPath || rec.cleaning) return
+  rec.cleaning = true
   const h = rec.host || host.value
   try {
     if (rec.direction === 'download') await DeleteLocal(rec.partPath)
@@ -198,6 +236,8 @@ async function cleanItem(rec) {
     // download = 本地的 DeleteLocal（保持既有文案），upload = 远程 ⇒ 归口复核。
     if (rec.direction === 'download') err('清理临时文件失败：' + String((e && e.message) || e))
     else await remoteOpFailed(e, h)
+  } finally {
+    rec.cleaning = false
   }
 }
 
@@ -832,6 +872,8 @@ function onSelect(pane, { item, event }) {
 }
 
 function askConflict(plan, hiddenSelected) {
+  // 覆写前先结算已挂起的冲突，避免前一个 await 永久悬挂（H13）。
+  if (conflict.resolve) { const prev = conflict.resolve; conflict.resolve = null; prev(null) }
   return new Promise((resolve) => {
     conflict.visible = true
     conflict.resolve = resolve
@@ -839,8 +881,8 @@ function askConflict(plan, hiddenSelected) {
     conflict.hiddenSelected = hiddenSelected
   })
 }
-function onConflictConfirm(policy) { conflict.visible = false; if (conflict.resolve) conflict.resolve(policy) }
-function onConflictCancel() { conflict.visible = false; if (conflict.resolve) conflict.resolve(null) }
+function onConflictConfirm(policy) { conflict.visible = false; const resolve = conflict.resolve; conflict.resolve = null; if (resolve) resolve(policy) }
+function onConflictCancel() { conflict.visible = false; const resolve = conflict.resolve; conflict.resolve = null; if (resolve) resolve(null) }
 
 // direction: 'download' | 'upload'
 // gesture: 'single' | 'batch'（默认 batch）。判别依据是**手势来源**而不是项数（spec 决策 7）：
@@ -1187,6 +1229,8 @@ function legacyAction(name, pane, it) {
 }
 
 function onKeydown(ev) {
+  // 任意 .ui-overlay 打开时（如 SettingsDialog）快捷键不得穿透到弹窗背后（H12）。
+  if (document.querySelector('.ui-overlay')) return
   // 模态框打开期间（AppDialog/ConflictDialog/SearchOverlay）底层文件键盘动作全部隔离：
   // 即使焦点意外留在列表上，Delete/Ctrl+A 也不得触发新的确认框覆盖 dialogResolve。
   if (dialog.value.visible || conflict.visible || search.visible) return
@@ -1343,7 +1387,7 @@ function onFilesDropped(payload) {
   lastDropPane.value = null
   hoverPane.value = null
   if (!pane) { err('落点无效：请把文件拖到左侧本地或右侧远程面板上再松手'); return }
-  handleSystemDrop(pane, payload.paths)
+  handleSystemDrop(pane, payload.paths).catch((e) => err(e))
 }
 
 async function handleSystemDrop(pane, paths) {
@@ -1351,7 +1395,8 @@ async function handleSystemDrop(pane, paths) {
   const h = host.value
   const remoteTarget = remotePath.value
   const localBase = localPath.value || '/'
-  const infos = await StatPaths(paths)
+  let infos
+  try { infos = await StatPaths(paths) } catch (e) { err(e); return }
   // PathInfo.Err 带 omitempty：成功项的 JSON 里**没有** err 键，因此只能用 if (i.err) 判失败。
   for (const i of infos) if (i.err) err(i.path + '：' + i.err)
   const ok = infos.filter((i) => !i.err)
@@ -1393,6 +1438,7 @@ async function handleSystemDrop(pane, paths) {
 
 onMounted(async () => {
   await loadHosts()
+  syncConnection() // 首次进入即同步已连接状态（M23）
   // V2：locations.load() 失败不得中断后续恢复（与下面 sftpui.load 同款兜底）：ListLocations reject
   // 时裸 await 会让 sftpui.load / 本地恢复 / loadLocal 全不执行，本地面板直接空着、用户以为坏了。
   // 失败只记日志，继续往下走。书签与双侧最近位置（T6 store）供两个面板头的位置下拉使用。
@@ -1548,6 +1594,7 @@ onActivated(() => {
   syncConnection()
 })
 onDeactivated(() => {
+  cancelPendingBottomTab()
   window.removeEventListener('click', outsideClick)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('dragend', clearDropHover)
@@ -1557,6 +1604,7 @@ onDeactivated(() => {
   onSplitterUp() // 拖拽中切标签：不摘会残留 window mousemove/mouseup
 })
 onUnmounted(() => {
+  cancelPendingBottomTab()
   window.removeEventListener('click', outsideClick)
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('dragend', clearDropHover)
@@ -1613,11 +1661,19 @@ onUnmounted(() => {
           @dragstart="onDragStart('remote', $event)" @dropon="onMoveDrop('remote', $event)" />
       </div>
     </div>
-    <TransferQueue :transfers="transfers" :now="now" @copy-failures="copyFailures"
-      @cancel="cancelTransfer" @retry="retryItem" @resume="resumeItem" @clean="cleanItem" />
     <div class="splitter" data-role="log-splitter" role="separator" aria-orientation="horizontal"
-      tabindex="0" title="拖动调整日志高度" @mousedown="onSplitterDown" @keydown="onSplitterKey"></div>
-    <div class="logpane ui-panel" :style="{ height: logHeight + 'px' }"><LogPanel :source-types="['sftp', 'system']" scope="sftp" /></div>
+      tabindex="0" title="拖动调整底部面板高度" @mousedown="onSplitterDown" @keydown="onSplitterKey"></div>
+    <div class="bottompane ui-panel" :style="{ height: logHeight + 'px' }">
+      <div class="bottomtabs" role="tablist">
+        <button role="tab" data-tab="transfer" :aria-selected="bottomTab === 'transfer'" :class="{ active: bottomTab === 'transfer' }" @click="selectBottomTab('transfer')">传输<template v-if="runningTransferCount">（{{ runningTransferCount }} 进行中）</template><template v-if="failedTransferCount"> · {{ failedTransferCount }} 失败</template></button>
+        <button role="tab" data-tab="log" :aria-selected="bottomTab === 'log'" :class="{ active: bottomTab === 'log' }" @click="selectBottomTab('log')">日志</button>
+      </div>
+      <div class="bottombody">
+        <div v-show="bottomTab === 'transfer'" class="tabbody"><TransferQueue :transfers="transfers" :now="now" @copy-failures="copyFailures"
+          @cancel="cancelTransfer" @retry="retryItem" @resume="resumeItem" @clean="cleanItem" /></div>
+        <div v-show="bottomTab === 'log'" class="tabbody"><LogPanel :source-types="['sftp', 'system']" scope="sftp" :active="bottomTab === 'log'" /></div>
+      </div>
+    </div>
 
     <!-- 菜单矩阵（spec §5.3）：只以 menuHasItem 一个判据切"空白/面板级"与"文件行"两支；
          每项的置灰统一写 `remoteDep && !connected` —— remoteDep 是 remoteDepFor(name) 经
@@ -1626,35 +1682,35 @@ onUnmounted(() => {
       <template v-if="!menuHasItem">
         <!-- 空白/面板级（列头与过滤栏背景同此）：🔄 刷新 · 📁 新建文件夹 · ⬆ 上传文件… -->
         <template v-for="remoteDep in [remoteDepFor('refresh')]" :key="'blank-pane'">
-          <button :disabled="remoteDep && !connected" @click="doAction('refresh')"><span class="ic">🔄</span>刷新</button>
-          <button :disabled="remoteDep && !connected" @click="doAction('mkdir')"><span class="ic">📁</span>新建文件夹</button>
+          <button class="mi-normal" :disabled="remoteDep && !connected" @click="doAction('refresh')"><span class="ic">🔄</span>刷新</button>
+          <button class="mi-normal" :disabled="remoteDep && !connected" @click="doAction('mkdir')"><span class="ic">📁</span>新建文件夹</button>
         </template>
         <template v-for="remoteDep in [remoteDepFor('upload-picked')]" :key="'blank-picked'">
-          <button :disabled="remoteDep && !connected" @click="doAction('upload-picked')"><span class="ic">⬆</span>上传文件…</button>
+          <button class="mi-transfer" :disabled="remoteDep && !connected" @click="doAction('upload-picked')"><span class="ic">⬆</span>上传文件…</button>
         </template>
       </template>
       <template v-else>
         <!-- 远程面板 · 文件行：⬇ 下载… · ⬆ 上传… · ✏ 重命名 · 🗑 删除 · ── · 🔄 刷新（不含 mkdir） -->
         <template v-if="menu.pane === 'remote'">
           <template v-for="remoteDep in [remoteDepFor('download')]" :key="'row-remote'">
-            <button :disabled="remoteDep && !connected" @click="doAction('download')"><span class="ic">⬇</span>下载…</button>
-            <button :disabled="remoteDep && !connected" @click="doAction('upload')"><span class="ic">⬆</span>上传…</button>
+            <button class="mi-transfer" :disabled="remoteDep && !connected" @click="doAction('download')"><span class="ic">⬇</span>下载…</button>
+            <button class="mi-transfer" :disabled="remoteDep && !connected" @click="doAction('upload')"><span class="ic">⬆</span>上传…</button>
             <MenuSubmenu label="复制" :items="COPY_ITEMS" @pick="doAction($event)" />
-            <button :disabled="remoteDep && !connected" @click="doAction('rename')"><span class="ic">✏</span>重命名</button>
-            <button :disabled="remoteDep && !connected" @click="doAction('remove')"><span class="ic">🗑</span>删除</button>
-            <button class="sep" :disabled="remoteDep && !connected" @click="doAction('refresh')"><span class="ic">🔄</span>刷新</button>
+            <button class="mi-edit" :disabled="remoteDep && !connected" @click="doAction('rename')"><span class="ic">✏</span>重命名</button>
+            <button class="mi-danger" :disabled="remoteDep && !connected" @click="doAction('remove')"><span class="ic">🗑</span>删除</button>
+            <button class="sep mi-normal" :disabled="remoteDep && !connected" @click="doAction('refresh')"><span class="ic">🔄</span>刷新</button>
           </template>
         </template>
         <!-- 本地面板 · 文件行：⬆ 上传到远程 · ✏ 重命名 · 🗑 删除 · ── · 🔄 刷新（不含 mkdir） -->
         <template v-else>
           <template v-for="remoteDep in [remoteDepFor('upload')]" :key="'row-local-remote'">
-            <button :disabled="remoteDep && !connected" @click="doAction('upload')"><span class="ic">⬆</span>上传到远程</button>
+            <button class="mi-transfer" :disabled="remoteDep && !connected" @click="doAction('upload')"><span class="ic">⬆</span>上传到远程</button>
           </template>
           <MenuSubmenu label="复制" :items="COPY_ITEMS" @pick="doAction($event)" />
           <template v-for="remoteDep in [remoteDepFor('rename')]" :key="'row-local'">
-            <button :disabled="remoteDep && !connected" @click="doAction('rename')"><span class="ic">✏</span>重命名</button>
-            <button :disabled="remoteDep && !connected" @click="doAction('remove')"><span class="ic">🗑</span>删除</button>
-            <button class="sep" :disabled="remoteDep && !connected" @click="doAction('refresh')"><span class="ic">🔄</span>刷新</button>
+            <button class="mi-edit" :disabled="remoteDep && !connected" @click="doAction('rename')"><span class="ic">✏</span>重命名</button>
+            <button class="mi-danger" :disabled="remoteDep && !connected" @click="doAction('remove')"><span class="ic">🗑</span>删除</button>
+            <button class="sep mi-normal" :disabled="remoteDep && !connected" @click="doAction('refresh')"><span class="ic">🔄</span>刷新</button>
           </template>
         </template>
       </template>
@@ -1692,6 +1748,11 @@ onUnmounted(() => {
 /* 系统拖入悬停提示（spec R3 的「拖入期间高亮，让用户确认落点」）：落点回退靠它可见 */
 .pane-wrap.drop-hover { outline: 2px dashed var(--accent); outline-offset: -2px; border-radius: 4px; }
 .splitter { height: 7px; flex: none; cursor: row-resize; background: var(--bg-elev); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-.logpane { flex: none; padding: 12px; overflow: auto; }
+.bottompane { flex: none; display: flex; flex-direction: column; overflow: hidden; }
+.bottomtabs { display: flex; gap: 6px; padding: 6px 8px 0; flex: none; }
+.bottomtabs button { height: auto; padding: 4px 12px; border-radius: 6px 6px 0 0; background: var(--surface); color: var(--text-dim); }
+.bottomtabs button.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.bottombody { flex: 1; min-height: 0; padding: 8px; }
+.tabbody { height: 100%; }
 .hidden-toggle { display: flex; align-items: center; gap: 4px; font-size: var(--fs-12); color: var(--text-dim); }
 </style>

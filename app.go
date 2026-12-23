@@ -81,6 +81,10 @@ type App struct {
 	// （AddRemoteRecent 等）。cfgMu 是不可重入的 RWMutex，同锁重入即死锁 ——
 	// 表现是测试 hang 到 timeout，而不是报错。
 	cfgMu stdsync.RWMutex
+	// tunnelRev/syncRev 由 cfgMu 保护：Update* 每次成功改写时递增，
+	// Start* 取快照时记录，启动完成后校验未被改写（H7 TOCTOU）。
+	tunnelRev uint64
+	syncRev   uint64
 
 	// H2: startup 早于 Init 注入 emit，加载错误先记录于此，Init 时补发事件。
 	// emitMu 保护 emit：startup 在 Init 之前就启动了 updater goroutine（它会调
@@ -92,10 +96,12 @@ type App struct {
 	// 深搜取消表：id → cancel。app.go 已 import "sshore/internal/sync"，
 	// 标准库互斥锁必须用 stdsync 别名，否则与 sync.Ctrl 冲突。
 	searchMu      stdsync.Mutex
-	searchCancels map[string]context.CancelFunc
+	searchCancels map[string]searchCancelEntry
+	searchSeq     uint64
 
 	// H2 同构：startup 阶段发现的预设文件问题（首次生成失败 / 坏文件），
 	// Init 时 emit 补发，前端日志面板可见。
+	// presetsPath/presetsErr 由 cfgMu 保护（H9）。
 	presetsPath string
 	presetsErr  error
 
@@ -116,6 +122,13 @@ var (
 	Version = "dev"
 	Repo    = "https://github.com/i2534/sshore"
 )
+
+// searchCancelEntry 是深搜取消表的一项：token 唯一标识本次搜索，
+// cleanup 只在 token 仍是当前记录时删除，避免误杀复用同 ID 的新搜索（M13）。
+type searchCancelEntry struct {
+	token  uint64
+	cancel context.CancelFunc
+}
 
 // appTitle 返回主窗口标题："SSHore <版本>"。版本取自构建注入的 Version
 // （未注入时为 dev），使发布包与开发态窗口标题都带版本号（见 Makefile LDFLAGS）。
@@ -238,15 +251,9 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	p, _ := config.DefaultConfigPath()
 	cfg, loadRes := a.loadOrBackupConfig(p)
-	a.cfgMu.Lock()
-	a.cfg = cfg
-	a.cfgPath = p
-	a.cfgReadOnly = loadRes.ReadOnly
-	a.cfgLoadErr = loadRes.Err
-	a.cfgBackupPath = loadRes.BackupPath
-	a.cfgBackupOK = loadRes.BackupOK
+	// H9：迁移与落盘必须在发布 a.cfg（加 cfgMu）之前完成，全部作用于局部 cfg；
+	// 预设路径/错误同样先算好，再在锁内一次性发布，避免无锁写 a.cfg/presetsPath。
 	readOnly := loadRes.ReadOnly
-	a.cfgMu.Unlock()
 	// 迁移落盘放在 startup 而不是 LoadConfig：读函数不写盘（且文件不存在时
 	// LoadConfig 会提前 return，迁移根本不会被触发）。internal/config 没有 dirty
 	// 机制，所以这里显式保存一次；MigrateLegacyRecents 幂等，后续启动是 no-op。
@@ -258,20 +265,30 @@ func (a *App) startup(ctx context.Context) {
 	// 预设文件只在"不存在"时生成一次；之后永不改写（用户的注释/顺序必须永久保留）。
 	// 判据是**文件存在性**，不是某个标记字段 —— "删条目"与"删文件"语义不同，见 README。
 	pp, perr := config.DefaultPresetsPath()
-	a.presetsPath = pp
+	var presetsErr error
 	if perr != nil {
-		a.presetsErr = perr
+		presetsErr = perr
 	} else if _, statErr := os.Stat(pp); errors.Is(statErr, os.ErrNotExist) {
 		// 只读降级时跳过默认预设生成写盘（H5：降级态不产生任何配置目录写入）。
 		if !readOnly {
 			if werr := config.SavePresets(pp, config.PresetsTemplate(toConfigPresets(preset.Defaults()))); werr != nil {
-				a.presetsErr = fmt.Errorf("生成默认预设文件 %s 失败: %w", pp, werr)
+				presetsErr = fmt.Errorf("生成默认预设文件 %s 失败: %w", pp, werr)
 			}
 		}
 	} else if _, lerr := config.LoadPresets(pp); lerr != nil {
 		// 坏文件：只记录、只降级，绝不覆盖用户文件
-		a.presetsErr = lerr
+		presetsErr = lerr
 	}
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.cfgPath = p
+	a.cfgReadOnly = loadRes.ReadOnly
+	a.cfgLoadErr = loadRes.Err
+	a.cfgBackupPath = loadRes.BackupPath
+	a.cfgBackupOK = loadRes.BackupOK
+	a.presetsPath = pp
+	a.presetsErr = presetsErr
+	a.cfgMu.Unlock()
 	// Task 13（spec D14）：清理 >7 天且名字含 PartMarker 的本地传输临时文件。
 	// 进程崩溃后登记的 knownParts 随进程消失，这些 .part 只能靠陈旧清理兜底。
 	//
@@ -420,6 +437,7 @@ func (a *App) Init(emit func(forward.Event)) {
 		a.cfg = &config.AppConfig{}
 	}
 	loadErr := a.cfgLoadErr
+	presetsErr := a.presetsErr
 	a.cfgMu.Unlock()
 	// H2: startup 阶段发现的配置损坏延迟到这里发事件（此时 emit 已可用）。
 	// 注意：前端订阅 log 事件可能更晚，该事件属尽力而为；可靠的用户可见保障
@@ -434,13 +452,13 @@ func (a *App) Init(emit func(forward.Event)) {
 		})
 	}
 	// 预设文件的问题同样补发（坏文件只降级不覆盖，用户需要看到原因）
-	if a.presetsErr != nil {
+	if presetsErr != nil {
 		a.emitEvent(forward.Event{
 			SourceType: "system",
 			SourceID:   "app",
 			TS:         time.Now().Format(time.RFC3339),
 			Level:      "error",
-			Message:    a.presetsErr.Error(),
+			Message:    presetsErr.Error(),
 		})
 	}
 }
@@ -934,7 +952,6 @@ func (a *App) UpdateTunnel(t config.Tunnel) error {
 		a.cfgMu.Unlock()
 		return err
 	}
-	wasEnabled := a.cfg.Tunnels[idx].Enabled
 	// 编辑即停用：运行中的隧道会先被停止；即使前端快照里带着旧的 Enabled=true
 	// （或并发 Stop 刚把它置 false），也绝不把 Enabled=true 写回成"配置说在跑但进程已停"。
 	t.Enabled = false
@@ -943,11 +960,12 @@ func (a *App) UpdateTunnel(t config.Tunnel) error {
 	copy(nt, a.cfg.Tunnels)
 	nt[idx] = t
 	a.cfg.Tunnels = nt
+	a.tunnelRev++
 	a.cfgMu.Unlock()
 	// 运行中的隧道先停再存：Stop 是进程操作（可能阻塞），必须在解锁之后。
-	if wasEnabled {
-		_ = fc.Stop(t.ID)
-	}
+	// H7：无论 wasEnabled 为何值都 Stop —— 否则并发 StartTunnel 基于旧配置
+	// 启动后会把新配置误标启用，实际运行的却是旧配置进程。
+	_ = fc.Stop(t.ID)
 	return a.saveConfig()
 }
 
@@ -1021,19 +1039,34 @@ func (a *App) StartTunnel(id string) error {
 	if ferr != nil {
 		return ferr
 	}
-	t, ok := a.findTunnel(id)
+	t, rev, ok := a.tunnelSnapshot(id)
 	if !ok {
 		return errors.New("tunnel not found")
 	}
 	if err := fc.Start(t); err != nil {
+		// H7：spawn 期间被并发 Stop/OnShutdown 取消时直接返回 nil，
+		// 绝不调用 setTunnelEnabled(id, true) 把已停止隧道持久化为启用。
+		if errors.Is(err, forward.ErrStartCancelled) {
+			// 若并发 Delete 已移除规则，仍按 not found 报错（区分删除与停止）。
+			if _, _, ok := a.tunnelSnapshot(id); !ok {
+				return errors.New("tunnel not found")
+			}
+			return nil
+		}
 		return err
 	}
 	// H7：只按 ID 定点更新 Enabled，绝不用启动前读到的旧结构体整条覆盖
 	// （否则会抹掉并发的 UpdateTunnel 新字段）。若规则已被并发删除，则立刻
 	// 停掉刚启动的进程并返回错误，避免"配置里没有但进程在跑"的孤儿。
-	if !a.setTunnelEnabled(id, true) {
+	found, stale := a.setTunnelEnabledChecked(id, true, rev)
+	if !found {
 		_ = fc.Stop(id)
 		return errors.New("tunnel not found")
+	}
+	if stale {
+		// 启动期间配置已被 Update 改写：停掉基于旧快照启动的陈旧进程。
+		_ = fc.Stop(id)
+		return errors.New("tunnel changed during start")
 	}
 	return a.saveConfig()
 }
@@ -1131,6 +1164,55 @@ func (a *App) setTunnelEnabled(id string, enabled bool) bool {
 	nt[idx].Enabled = enabled
 	a.cfg.Tunnels = nt
 	return true
+}
+
+// tunnelSnapshot 在读锁下取隧道快照与当前 tunnelRev。
+func (a *App) tunnelSnapshot(id string) (config.Tunnel, uint64, bool) {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	if a.cfg == nil {
+		return config.Tunnel{}, 0, false
+	}
+	for _, t := range a.cfg.Tunnels {
+		if t.ID == id {
+			return t, a.tunnelRev, true
+		}
+	}
+	return config.Tunnel{}, 0, false
+}
+
+// setTunnelEnabledChecked 在 revision 未变时才置 Enabled。
+// 返回 (found, stale)：未命中 found=false；命中但 rev 已变 stale=true（不改动）。
+func (a *App) setTunnelEnabledChecked(id string, enabled bool, rev uint64) (bool, bool) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if a.cfg == nil || a.tunnelRev != rev {
+		if a.cfg == nil {
+			return false, false
+		}
+		// rev 不匹配时先确认条目仍存在，区分"已删除"与"已改写"。
+		for _, t := range a.cfg.Tunnels {
+			if t.ID == id {
+				return true, true
+			}
+		}
+		return false, false
+	}
+	idx := -1
+	for i := range a.cfg.Tunnels {
+		if a.cfg.Tunnels[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, false
+	}
+	nt := make([]config.Tunnel, len(a.cfg.Tunnels))
+	copy(nt, a.cfg.Tunnels)
+	nt[idx].Enabled = enabled
+	a.cfg.Tunnels = nt
+	return true, false
 }
 
 // AutoStartEnabled starts all tunnels that were enabled at last run.
@@ -1640,6 +1722,15 @@ func (a *App) RenameLocal(oldPath, newPath string) error {
 	}
 	if dstInfo, derr := os.Lstat(newPath); derr == nil {
 		if dstInfo.IsDir() {
+			// M16：大小写不敏感文件系统上仅改大小写的目录重命名会命中原目录，
+			// SameFile 时放行 os.Rename（POSIX 上 Clean 相同已在前面处理）。
+			srcInfo, serr := os.Lstat(oldPath)
+			if serr != nil {
+				return serr
+			}
+			if os.SameFile(dstInfo, srcInfo) {
+				return os.Rename(oldPath, newPath)
+			}
 			return fmt.Errorf("目标路径已存在且为目录，拒绝覆盖: %s → %s", oldPath, newPath)
 		}
 		srcInfo, serr := os.Lstat(oldPath)
@@ -1790,25 +1881,37 @@ type LocalSearchOutcome struct {
 	Cancelled  bool          `json:"cancelled"`
 }
 
-func (a *App) trackSearch(id string) (context.Context, context.CancelFunc) {
+// trackSearch 登记一次深搜，返回 ctx 与基于唯一令牌的 cleanup 闭包：
+// cleanup 只取消自身并在 token 仍匹配时删除记录，不误杀复用同 ID 的新搜索（M13）。
+func (a *App) trackSearch(id string) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.searchMu.Lock()
 	if a.searchCancels == nil {
-		a.searchCancels = map[string]context.CancelFunc{}
+		a.searchCancels = map[string]searchCancelEntry{}
 	}
 	if old, ok := a.searchCancels[id]; ok {
-		old()
+		old.cancel()
 	}
-	a.searchCancels[id] = cancel
+	a.searchSeq++
+	token := a.searchSeq
+	a.searchCancels[id] = searchCancelEntry{token: token, cancel: cancel}
 	a.searchMu.Unlock()
-	return ctx, cancel
+	cleanup := func() {
+		cancel()
+		a.searchMu.Lock()
+		if e, ok := a.searchCancels[id]; ok && e.token == token {
+			delete(a.searchCancels, id)
+		}
+		a.searchMu.Unlock()
+	}
+	return ctx, cleanup
 }
 
 // SearchCancel 取消指定搜索；完成后由调用方调用（幂等）。
 func (a *App) SearchCancel(id string) {
 	a.searchMu.Lock()
-	if c, ok := a.searchCancels[id]; ok {
-		c()
+	if e, ok := a.searchCancels[id]; ok {
+		e.cancel()
 		delete(a.searchCancels, id)
 	}
 	a.searchMu.Unlock()
@@ -1817,8 +1920,8 @@ func (a *App) SearchCancel(id string) {
 // SftpSearch 远端深搜。取消**不**作为 error 返回：Wails 在 err != nil 时会丢弃
 // 第一个返回值，前端将拿不到部分结果（spec §3 决策 18）。
 func (a *App) SftpSearch(req RemoteSearchRequest) (sftp.SearchOutcome, error) {
-	ctx, cancel := a.trackSearch(req.ID)
-	defer func() { cancel(); a.SearchCancel(req.ID) }()
+	ctx, cleanup := a.trackSearch(req.ID)
+	defer cleanup()
 	c, cerr := a.sftpCtrl()
 	if cerr != nil {
 		return sftp.SearchOutcome{}, cerr
@@ -1842,8 +1945,8 @@ func (a *App) SftpSearch(req RemoteSearchRequest) (sftp.SearchOutcome, error) {
 // LocalSearch 本地深搜。localfs.Search 取消时**只**返回 err（没有 Cancelled 字段），
 // 这里统一转成 Cancelled=true + nil error，与远端保持一致（否则前端拿不到部分结果）。
 func (a *App) LocalSearch(req LocalSearchRequest) (LocalSearchOutcome, error) {
-	ctx, cancel := a.trackSearch(req.ID)
-	defer func() { cancel(); a.SearchCancel(req.ID) }()
+	ctx, cleanup := a.trackSearch(req.ID)
+	defer cleanup()
 	hits, skipped, truncated, err := localfs.Search(ctx, req.Root, req.Pattern, localfs.SearchOpts{
 		MaxDepth: normDepth(req.MaxDepth), Limit: req.Limit,
 	})
@@ -1904,8 +2007,11 @@ type Presets struct {
 func (a *App) ListPresets() Presets {
 	var entries []preset.Entry
 	var perr string
-	if a.presetsPath != "" {
-		ps, err := config.LoadPresets(a.presetsPath)
+	a.cfgMu.RLock()
+	pp := a.presetsPath
+	a.cfgMu.RUnlock()
+	if pp != "" {
+		ps, err := config.LoadPresets(pp)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				perr = err.Error() // 坏文件：只降级、只报告，绝不覆盖用户文件
@@ -2411,6 +2517,7 @@ func (a *App) UpdateSyncRule(r config.SyncRule) error {
 	copy(ns, a.cfg.Syncs)
 	ns[idx] = r
 	a.cfg.Syncs = ns
+	a.syncRev++
 	a.cfgMu.Unlock()
 	// 运行中的规则先停再存（不做热更新：远端根路径可能整个换掉）。
 	// Stop 可能阻塞，必须在解锁之后。
@@ -2469,7 +2576,7 @@ func (a *App) StartSyncRule(id string) error {
 	if serr != nil {
 		return serr
 	}
-	rule, ok := a.findSyncRule(id)
+	rule, rev, ok := a.syncSnapshot(id)
 	if !ok {
 		return errors.New("sync rule not found")
 	}
@@ -2477,12 +2584,18 @@ func (a *App) StartSyncRule(id string) error {
 		return err
 	}
 	// H7：只按 ID 定点更新 Enabled，绝不用启动前的旧结构体覆盖并发的 UpdateSyncRule。
-	if !a.setSyncRuleEnabled(id, true) {
+	found, stale := a.setSyncRuleEnabledChecked(id, true, rev)
+	if !found {
 		// 启动期间规则被并发删除：停掉刚起来的 loop，并清掉它可能重建的状态/临时文件。
 		_ = sc.Stop(id)
 		_ = os.Remove(filepath.Join(stateDir(), "sync-"+rule.ID+".json"))
 		_, _ = sync.CleanupParts(rule.LocalPath, id)
 		return errors.New("sync rule not found")
+	}
+	if stale {
+		// 启动期间配置已被 Update 改写：停掉基于旧快照启动的陈旧 loop。
+		_ = sc.Stop(id)
+		return errors.New("sync rule changed during start")
 	}
 	return a.saveConfig()
 }
@@ -2600,6 +2713,53 @@ func (a *App) setSyncRuleEnabled(id string, enabled bool) bool {
 	ns[idx].Enabled = enabled
 	a.cfg.Syncs = ns
 	return true
+}
+
+// syncSnapshot 在读锁下取同步规则快照与当前 syncRev。
+func (a *App) syncSnapshot(id string) (config.SyncRule, uint64, bool) {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	if a.cfg == nil {
+		return config.SyncRule{}, 0, false
+	}
+	for _, e := range a.cfg.Syncs {
+		if e.ID == id {
+			return e, a.syncRev, true
+		}
+	}
+	return config.SyncRule{}, 0, false
+}
+
+// setSyncRuleEnabledChecked 在 revision 未变时才置 Enabled。
+func (a *App) setSyncRuleEnabledChecked(id string, enabled bool, rev uint64) (bool, bool) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if a.cfg == nil {
+		return false, false
+	}
+	if a.syncRev != rev {
+		for _, e := range a.cfg.Syncs {
+			if e.ID == id {
+				return true, true
+			}
+		}
+		return false, false
+	}
+	idx := -1
+	for i := range a.cfg.Syncs {
+		if a.cfg.Syncs[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, false
+	}
+	ns := make([]config.SyncRule, len(a.cfg.Syncs))
+	copy(ns, a.cfg.Syncs)
+	ns[idx].Enabled = enabled
+	a.cfg.Syncs = ns
+	return true, false
 }
 
 // localStateOf 读取本地文件现状，供冲突裁决使用（只读，不做传输）。

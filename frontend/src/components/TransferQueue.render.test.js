@@ -82,11 +82,10 @@ describe('TransferQueue.vue 生产渲染（SSR）', () => {
   })
 
   // —— Task 5：传输队列空态不占高 ——
-  it('无任务时不渲染任何内容（空态不再占一行高度）', async () => {
-    // render(transfers) 是本文件顶部既有的辅助：renderToString(createSSRApp(...))
+  it('无任务时渲染友好空状态占位（N3 Tab 内容区）', async () => {
     const html = await render([])
-    expect(html).not.toContain('class="queue"')
-    expect(html).not.toContain('无传输任务')
+    expect(html).toContain('暂无传输记录')
+    expect(html).toContain('class="queue empty"')
   })
 
   it('有任务时渲染 .queue 根元素（证明上面的空态断言不是恒真）', async () => {

@@ -4,12 +4,16 @@ package sshconn
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
+	"sync"
 
 	"sshore/internal/osutil"
 )
@@ -17,25 +21,91 @@ import (
 // controlDirName 沿用既有目录名，保证 sftp.Ctrl.CloseAll 的清理语义不变。
 const controlDirName = "sshore-sftp-ctrl"
 
+// masterMu 串行化 EnsureMaster：并发调用不得误删对方刚建好的 live socket。
+var masterMu sync.Mutex
+
+func uidSuffix() string {
+	if uid := os.Getuid(); uid >= 0 {
+		return fmt.Sprintf("%d", uid)
+	}
+	return "nouser"
+}
+
+// controlDirCandidates 按优先级列候选：XDG_RUNTIME_DIR 优先，否则 TempDir。
+func controlDirCandidates() []string {
+	name := controlDirName + "-" + uidSuffix()
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		return []string{filepath.Join(xdg, name), filepath.Join(os.TempDir(), name)}
+	}
+	return []string{filepath.Join(os.TempDir(), name)}
+}
+
+// validateControlDir 创建并校验单个候选目录：0700 权限与当前用户属主（Unix）。
+func validateControlDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("创建 ControlMaster 目录失败: %w", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("校验 ControlMaster 目录失败: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("ControlMaster 路径不是目录: %s", dir)
+	}
+	if runtime.GOOS != "windows" {
+		if info.Mode().Perm()&077 != 0 {
+			return fmt.Errorf("ControlMaster 目录权限过宽（需 0700）: %s (%v)", dir, info.Mode().Perm())
+		}
+		// 属主校验用反射读 Stat_t.Uid（Windows 无 syscall.Stat_t，编译期不可直引）。
+		if sys := info.Sys(); sys != nil {
+			if v := reflect.ValueOf(sys); v.Kind() == reflect.Struct {
+				if f := v.FieldByName("Uid"); f.IsValid() && f.Kind() == reflect.Uint32 && int(f.Uint()) != os.Getuid() {
+					return fmt.Errorf("ControlMaster 目录属主不是当前用户: %s", dir)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// ControlDir 按用户隔离：优先 XDG_RUNTIME_DIR（不可用/不可写时回退 TempDir）。
 func ControlDir() string {
-	return filepath.Join(os.TempDir(), controlDirName)
+	for _, dir := range controlDirCandidates() {
+		if validateControlDir(dir) == nil {
+			return dir
+		}
+	}
+	return controlDirCandidates()[len(controlDirCandidates())-1]
+}
+
+// ensureControlDir 严格校验 ControlDir 的可用性（EnsureMaster 用）。
+func ensureControlDir() (string, error) {
+	dir := ControlDir()
+	if err := validateControlDir(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 // ControlPath 的 key 必须包含 user：同一 host 上不同 user 的规则若共用
 // 一个 master，ssh 要么拒绝复用、要么用错身份读写远端文件。
+// H8：socket 名用定长 cm-<sha256 前 16 位 hex>.sock，彻底消除 OpenSSH % 令牌
+// 展开与 AF_UNIX sun_path 长度溢出；best-effort 建目录（EnsureMaster 严格校验）。
 func ControlPath(host, user string) string {
-	_ = os.MkdirAll(ControlDir(), 0700)
-	name := url.PathEscape(host)
-	if user != "" {
-		name += "+" + url.PathEscape(user)
-	}
-	return filepath.Join(ControlDir(), "cm-"+name+".sock")
+	_, _ = ensureControlDir()
+	sum := sha256.Sum256([]byte(host + "\x00" + user))
+	return filepath.Join(ControlDir(), "cm-"+hex.EncodeToString(sum[:])[:16]+".sock")
 }
 
 // EnsureMaster 幂等建立 ControlMaster。
 // 判活必须用 ssh -O check 的退出码，不能用 os.Stat：kill -9 残留的 socket
 // 文件会一直 stat 成功，此后所有连接静默退化成各自建连。
 func EnsureMaster(ctx context.Context, r osutil.CtxRunner, host, user string) error {
+	masterMu.Lock()
+	defer masterMu.Unlock()
+	if _, err := ensureControlDir(); err != nil {
+		return err
+	}
 	cp := ControlPath(host, user)
 	if masterAlive(ctx, r, cp, host) {
 		return nil
@@ -59,7 +129,7 @@ func EnsureMaster(ctx context.Context, r osutil.CtxRunner, host, user string) er
 	if user != "" {
 		args = append(args, "-o", "User="+user)
 	}
-	args = append(args, host)
+	args = append(args, "--", host)
 	out, err := r(ctx, "ssh", args...)
 	if err != nil {
 		return fmt.Errorf("建立 ControlMaster 失败: %w (%s)", err, strings.TrimSpace(out.Stderr))
@@ -78,7 +148,7 @@ func EnsureMaster(ctx context.Context, r osutil.CtxRunner, host, user string) er
 // masterAlive 用 ssh -O check 的退出码判断 ControlMaster 是否存活。不能用
 // os.Stat：kill -9 残留的 socket 文件会一直 stat 成功。
 func masterAlive(ctx context.Context, r osutil.CtxRunner, cp, host string) bool {
-	out, err := r(ctx, "ssh", "-O", "check", "-o", "ControlPath="+cp, host)
+	out, err := r(ctx, "ssh", "-O", "check", "-o", "ControlPath="+cp, "--", host)
 	return err == nil && out.ExitCode == 0
 }
 
@@ -94,7 +164,7 @@ func Exec(ctx context.Context, r osutil.CtxRunner, host, user, remoteCmd string)
 	if user != "" {
 		args = append(args, "-o", "User="+user)
 	}
-	args = append(args, host, remoteCmd)
+	args = append(args, "--", host, remoteCmd)
 	return r(ctx, "ssh", args...)
 }
 

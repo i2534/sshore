@@ -44,6 +44,16 @@ describe('log store ring buffer', () => {
     expect(s.sourceFor('forward')).toBe('tun-1')
   })
 
+  it('seq 单调递增：满 cap 后 length 恒定但 seq 仍变化（M18）', () => {
+    const s = useLogStore()
+    s.cap = 2
+    for (let i = 0; i < 4; i++) s.add({ source_id: String(i), level: 'info', message: 'm' })
+    expect(s.logs.length).toBe(2)
+    expect(s.seq).toBe(4)
+    s.clear()
+    expect(s.seq).toBe(5)
+  })
+
   it('clear empties logs', () => {
     const s = useLogStore()
     s.add({ source_id: 'a', level: 'info', message: 'x' })

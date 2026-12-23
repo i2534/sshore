@@ -73,6 +73,9 @@ type TransferError struct {
 func (e *TransferError) Error() string {
 	var base string
 	switch {
+	case e.Err != nil && e.RemoteMsg != "":
+		// M1：两者都体现，远端原文（Banner/Warning）不得遮蔽真实错误。
+		base = fmt.Sprintf("%s %s: %v (%s)", e.Op, e.Path, e.Err, e.RemoteMsg)
 	case e.RemoteMsg != "":
 		base = fmt.Sprintf("%s %s: %s", e.Op, e.Path, e.RemoteMsg)
 	case e.Err != nil:

@@ -67,6 +67,8 @@ func includeBaseDirs(configPath string) []string {
 // includeGlobs 从一行配置文本提取 Include 指令的 glob 列表；非 Include 行返回
 // nil。支持多 glob、双引号、`Include=` 写法与行尾注释（与库 lexer 语义对齐）。
 func includeGlobs(line string) []string {
+	// M15：Windows CRLF 配置行尾带 \r，必须先剥离，否则 glob 尾部含 \r 匹配失败。
+	line = strings.TrimSuffix(line, "\r")
 	s := strings.TrimLeft(line, " \t")
 	if s == "" || s[0] == '#' {
 		return nil

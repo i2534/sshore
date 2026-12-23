@@ -1,6 +1,7 @@
 package forward
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -11,6 +12,11 @@ import (
 	"sshore/internal/config"
 	"sshore/internal/osutil"
 )
+
+// ErrStartCancelled 表示 Start 的 spawn 期间被并发 Stop/OnShutdown 取消，
+// 刚 spawn 的进程已被 Kill、隧道保持 stopped。调用方必须据此区别于启动
+// 成功（不得把已停止隧道持久化为 Enabled）。
+var ErrStartCancelled = errors.New("tunnel start cancelled")
 
 type State string
 
@@ -49,7 +55,10 @@ func BuildArgs(t config.Tunnel) []string {
 		return nil
 	}
 	args := []string{
-		"ssh", "-N",
+		// -v（DEBUG1）让 ssh 打印建连/认证/端口监听/每次转发连接与 channel
+		// 失败等内部事件；否则默认 INFO 下转发内部动态几乎静默（N1）。
+		// 噪音控制不在参数层做，而在 trySpawn 的行过滤器里做。
+		"ssh", "-N", "-v",
 		"-o", "ConnectTimeout=10",
 		"-o", "BatchMode=yes",
 		"-o", "IdentitiesOnly=yes",
@@ -182,7 +191,9 @@ func (c *Ctrl) Start(t config.Tunnel) error {
 	c.mu.Lock()
 	if p, ok := c.procs[t.ID]; ok {
 		p.mu.Lock()
-		occupied := p.state == StateConnecting || p.state == StateConnected
+		// M14：重连期间 respawnLoop 仍持有 entry 与 cancel 通道，视为占用；
+		// 否则并发 Start 会覆盖 entry 却不关闭旧 cancel，两个循环竞争绑定端口。
+		occupied := p.state == StateConnecting || p.state == StateConnected || p.state == StateReconnecting
 		p.mu.Unlock()
 		if occupied {
 			c.mu.Unlock()
@@ -254,8 +265,9 @@ func (c *Ctrl) Start(t config.Tunnel) error {
 	c.mu.Unlock()
 	if !adopted {
 		_ = proc.Kill()
-		// 用户已停止（Stop/OnShutdown 均返回 nil）：保持「已停止」语义，不报错。
-		return nil
+		// 被并发 Stop/OnShutdown 取消：保持「已停止」语义，但必须返回专门的
+		// sentinel，让上层不要把已停止隧道持久化为 Enabled（H7）。
+		return ErrStartCancelled
 	}
 	c.emitEvent(t.ID, "info", "connected")
 	go c.watchExit(t.ID, entry, proc)
@@ -274,8 +286,72 @@ func (c *Ctrl) trySpawn(t config.Tunnel) (*osutil.Process, error) {
 	}
 	spawnArgs := args[1:]
 	return c.spawner.Start("ssh", spawnArgs, func(line string) {
-		c.emitEvent(t.ID, sshLineLevel(line), line)
+		if !shouldEmitSSHLine(line) {
+			return
+		}
+		c.emitEvent(t.ID, sshLineLevel(line), stripSSHDebugPrefix(line))
 	})
+}
+
+// stripSSHDebugPrefix 去掉 debugN: 前缀以便阅读（仅展示层，不影响分级）。
+func stripSSHDebugPrefix(line string) string {
+	for _, p := range []string{"debug1: ", "debug2: ", "debug3: "} {
+		if strings.HasPrefix(line, p) {
+			return strings.TrimSpace(line[len(p):])
+		}
+	}
+	return line
+}
+
+// shouldEmitSSHLine 是 ssh -v（DEBUG1）输出的行过滤器（N1）：
+// 非 debug 行全部保留；debug 行只保留建连/认证/端口监听/转发连接/
+// channel 打开·失败·关闭等转发内部信息，过滤 kex/算法协商/配置读取/
+// 密钥枚举等纯噪音，避免刷爆前端 1000 条环形日志。
+func shouldEmitSSHLine(line string) bool {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return false
+	}
+	if !isSSHDebugLine(line) {
+		return true
+	}
+	body := strings.ToLower(stripSSHDebugPrefix(line))
+	keep := []string{
+		"connecting to", "connection established", "authenticated to",
+		"authenticating", "next authentication", "authentication succeeded",
+		"listening port", "remote forward success", "local connections to",
+		"forwarding to", "forwarding failed", "connection to port",
+		"direct-tcpip", "forwarded-tcpip", "remote forward", "local forward",
+		"bind:", "address already in use", "permission denied",
+		"connection refused", "timed out", "timeout",
+		"open failed", "administratively prohibited", "connect failed",
+		"entering interactive", "session established", "jump host",
+		"proxy jump", "forwarding", "socks", "channel",
+	}
+	for _, k := range keep {
+		if strings.Contains(body, k) {
+			// channel 行只保留打开/关闭/确认/eof 等事件，过滤 client_input 等噪音。
+			if k == "channel" {
+				for _, ev := range []string{"open", "close", "closed", "failed", "new", "eof", "confirm"} {
+					if strings.Contains(body, ev) {
+						return true
+					}
+				}
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isSSHDebugLine(line string) bool {
+	for _, p := range []string{"debug1:", "debug2:", "debug3:"} {
+		if strings.HasPrefix(line, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // sshLineLevel 对 ssh 子进程的 stderr 行做粗略分级：
@@ -286,6 +362,11 @@ func sshLineLevel(line string) string {
 	switch {
 	case strings.Contains(l, "warning"):
 		return "warn"
+	case strings.Contains(l, "open failed"),
+		strings.Contains(l, "forwarding failed"),
+		strings.Contains(l, "administratively prohibited"),
+		strings.Contains(l, "connect failed"):
+		return "error"
 	case strings.Contains(l, "error"),
 		strings.Contains(l, "failed"),
 		strings.Contains(l, "denied"),

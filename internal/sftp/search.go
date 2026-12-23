@@ -48,7 +48,8 @@ func searchBFS(ctx context.Context,
 	if limit <= 0 {
 		limit = 500
 	}
-	root = strings.TrimRight(root, "/")
+	// M7：规范化 root，避免 "a//b"、"a/./b" 污染 Hit.Path 与队列路径。
+	root = path.Clean(root)
 	if root == "" {
 		root = "/"
 	}
@@ -93,11 +94,12 @@ func searchBFS(ctx context.Context,
 					rel = strings.TrimPrefix(strings.TrimPrefix(n.dir, root), "/") + "/" + it.Name
 				}
 				if namepattern.Match(pattern, rel, it.Name) {
-					out.Hits = append(out.Hits, SearchHit{Path: rel, IsDir: it.IsDir, Size: it.Size, ModTime: it.ModTime})
+					// M7：append 前判满 —— 恰好命中 limit 条且无更多命中时不误报 Truncated。
 					if len(out.Hits) >= limit {
 						out.Truncated = true
 						return out, nil
 					}
+					out.Hits = append(out.Hits, SearchHit{Path: rel, IsDir: it.IsDir, Size: it.Size, ModTime: it.ModTime})
 				}
 				if it.IsDir && (maxDepth < 0 || n.depth < maxDepth) {
 					queue = append(queue, node{dir: path.Join(n.dir, it.Name), depth: n.depth + 1})

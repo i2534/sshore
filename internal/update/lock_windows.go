@@ -26,10 +26,9 @@ func Acquire(exeDir string) (func(), error) {
 		return nil, err
 	}
 	h, err := windows.CreateMutex(nil, false, name)
-	// GetLastError 必须紧跟 CreateMutex 取，中间不能插入任何可能覆写
-	// 线程 last-error 的调用；命名互斥体已存在时返回 ERROR_ALREADY_EXISTS。
-	lastErr := windows.GetLastError()
-	if h != 0 && (err != nil || errors.Is(lastErr, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_ALREADY_EXISTS)) {
+	// CreateMutex 返回的 err 已携带 ERROR_ALREADY_EXISTS，无需再调
+	// windows.GetLastError()（那会在未锁 OS 线程时读取不可靠的 last-error）。
+	if h != 0 && errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		// 两种冲突路径都要关掉 CreateMutex 返回的句柄，否则句柄外泄、
 		// 进程存活期间会一直把自己挡在锁外。
 		_ = windows.CloseHandle(h)

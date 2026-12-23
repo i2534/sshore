@@ -68,3 +68,25 @@ func TestValidateTunnelInvalidMode(t *testing.T) {
 		t.Fatal("invalid mode must be rejected")
 	}
 }
+
+// L3：SSH 端口 -p 范围校验；0（默认）允许，负数/越界拒绝。
+func TestValidateTunnelSSHPortRange(t *testing.T) {
+	base := config.Tunnel{ID: "x", Host: "ai", Mode: "local",
+		ListenBind: "127.0.0.1", ListenPort: 23080,
+		TargetHost: "127.0.0.1", TargetPort: 3080}
+	if err := ValidateTunnel(base); err != nil {
+		t.Fatalf("Port=0 应允许: %v", err)
+	}
+	for _, p := range []int{-1, 65536, 70000} {
+		tr := base
+		tr.Port = p
+		if err := ValidateTunnel(tr); err == nil {
+			t.Fatalf("Port=%d 必须被拒绝", p)
+		}
+	}
+	tr := base
+	tr.Port = 65535
+	if err := ValidateTunnel(tr); err != nil {
+		t.Fatalf("Port=65535 应允许: %v", err)
+	}
+}

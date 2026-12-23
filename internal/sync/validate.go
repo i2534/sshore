@@ -40,6 +40,18 @@ func ValidateSyncRule(r config.SyncRule) error {
 	if !forward.ValidateHost(r.Host) {
 		return fmt.Errorf("主机名不合法: %q", r.Host)
 	}
+	// User 会拼进 ssh -o User= 与 ControlPath：空表示用默认用户；非空时禁止
+	// 空白/控制字符（注入）、%（OpenSSH 令牌展开）、路径分隔符与 - 前缀（选项注入）。
+	if r.User != "" {
+		if strings.HasPrefix(r.User, "-") {
+			return fmt.Errorf("用户名不得以 - 开头: %q", r.User)
+		}
+		for _, ru := range r.User {
+			if unicode.IsSpace(ru) || unicode.IsControl(ru) || ru == '%' || ru == '/' || ru == '\\' {
+				return fmt.Errorf("用户名含非法字符: %q", r.User)
+			}
+		}
+	}
 	if r.Kind != "dir" && r.Kind != "file" {
 		return fmt.Errorf("kind 必须是 dir 或 file，得到 %q", r.Kind)
 	}

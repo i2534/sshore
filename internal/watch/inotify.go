@@ -227,21 +227,22 @@ func (s *InotifySource) emit(ch chan Event, ev Event, done chan struct{}) {
 
 func (s *InotifySource) handleStdout(ch chan Event) func(string) {
 	return func(line string) {
+		// **先解析事件，再判诊断文本**（M8）：文件名可能含 "upper limit" /
+		// "failed to watch" / "watches established" 等子串，先做子串匹配会误报
+		// 致命错误并丢弃真实事件。只有非事件行才走诊断识别。
 		// **-tt 下远端 stderr 与 stdout 合并**（实测：Setting up watches... 就出现在
-		// stdout 里），所以 watch 故障文案必须在这里也识别一次——只挂在 OnStderr
-		// 上等于死路径，徽章会一直显示 inotify 而 watch 其实残缺。
+		// stdout 里），所以 watch 故障文案仍需在这里识别——只挂在 OnStderr 上等于死路径。
+		if ev, ok := ParseInotifyLine(s.opts.RemotePath, line); ok {
+			s.mu.Lock()
+			done := s.done
+			s.mu.Unlock()
+			s.emit(ch, ev, done)
+			return
+		}
 		if s.noteWatchProblem(ch, line) {
 			return
 		}
-		ev, ok := ParseInotifyLine(s.opts.RemotePath, line)
-		if !ok {
-			s.countUnmatched(line)
-			return
-		}
-		s.mu.Lock()
-		done := s.done
-		s.mu.Unlock()
-		s.emit(ch, ev, done)
+		s.countUnmatched(line)
 	}
 }
 

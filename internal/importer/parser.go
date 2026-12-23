@@ -95,6 +95,10 @@ func parsePort(tok string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid port %q", tok)
 	}
+	// L3：端口范围 1-65535（-p/-L/-R/-D 共用），拒绝 0 与越界值。
+	if p < 1 || p > 65535 {
+		return 0, fmt.Errorf("invalid port %q", tok)
+	}
 	return p, nil
 }
 
@@ -195,6 +199,10 @@ func makeTunnel(flag, spec, host, jump, user string, port int) (config.Tunnel, e
 	}
 	parts := splitSpec(spec)
 	if mode == "dynamic" {
+		// L3：-D 仅允许 port 或 bind:port 两种分段，多余分段必须拒绝。
+		if len(parts) != 1 && len(parts) != 2 {
+			return t, fmt.Errorf("malformed %s spec %q", mode, spec)
+		}
 		if len(parts) == 1 {
 			p, err := parsePort(parts[0])
 			if err != nil {

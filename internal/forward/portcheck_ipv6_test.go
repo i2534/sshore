@@ -33,7 +33,7 @@ func TestCheckLocalPortIPv6Loopback(t *testing.T) {
 // F2 回归：BuildArgs 对 IPv6 字面量 bind 必须按 ssh 语法加方括号。
 // 字面量断言：-L/-R/-D 三种模式的转发 spec。
 func TestBuildArgsIPv6ListenBind(t *testing.T) {
-	prefix := []string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes"}
+	prefix := []string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes"}
 	c := base()
 	c.ListenBind = "::1"
 	expect(t, BuildArgs(c), append(append([]string{}, prefix...), "-L", "[::1]:5432:127.0.0.1:5432", "prod-db"))
@@ -48,14 +48,14 @@ func TestBuildArgsEmptyListenBindUnchanged(t *testing.T) {
 	c := base()
 	c.ListenBind = ""
 	expect(t, BuildArgs(c),
-		[]string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
+		[]string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes",
 			"-L", ":5432:127.0.0.1:5432", "prod-db"})
 }
 
 // H6：TargetHost 为 IPv6 字面量（裸地址或已带方括号）时也必须补方括号；
 // ListenBind 已带方括号时不得重复包裹。
 func TestBuildArgsIPv6TargetHostAndBracketedBind(t *testing.T) {
-	prefix := []string{"ssh", "-N", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes"}
+	prefix := []string{"ssh", "-N", "-v", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ExitOnForwardFailure=yes"}
 	c := base()
 	c.ListenBind = "[::1]"
 	c.TargetHost = "::1"

@@ -21,12 +21,15 @@ export function createSourceCommitter(save, delay = 500) {
     return run();
   };
   commit.pending = () => timer !== null;
+  commit.cancel = () => {
+    if (timer !== null) { clearTimeout(timer); timer = null; }
+  };
   return commit;
 }
 </script>
 
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useUpdateStore } from "../stores/update";
 import { useSettingsStore } from "../stores/settings";
 import { stateLabel, statusMessage, actions, progressPercent, progressText } from "../utils/update";
@@ -134,12 +137,13 @@ async function run(fn) {
 // 跳过/取消跳过后必须重读设置：后端直接改了 TOML，前端快照会过期（spec §6 第 2 条）。
 async function skip() {
   await run(() => update.skip(update.info.latest));
-  await settings.load();
+  try { await settings.load(); } catch (e) { commitError.value = e && e.message ? String(e.message) : String(e); }
 }
 async function clearSkip() {
   await run(() => update.clearSkip());
-  await settings.load();
+  try { await settings.load(); } catch (e) { commitError.value = e && e.message ? String(e.message) : String(e); }
 }
+onUnmounted(() => { if (commitSource.cancel) commitSource.cancel(); });
 async function applyNow() {
   if (customSource.value && !globalThis.confirm("更新源为自定义地址，确认继续？")) return;
   await run(() => update.apply());

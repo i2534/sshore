@@ -385,15 +385,16 @@ func (p *Pool) Probe(ctx context.Context, host, user string) bool {
 		p.Release(s, false)
 		return false
 	}
-	_, err = s.Conn.ReadDirContext(cctx, ".")
-	if err != nil && cctx.Err() != nil {
-		// 这次失败只说明「预算被拨号吃满了」，不说明链路坏：会话是刚建出来的，用新预算
-		// 复核一次。新预算仍以调用方的 ctx 为父 —— 调用方自己取消/超时时照样立刻失败
-		// （那是调用方的意思，不是探针的误判）。
-		rctx, rcancel := context.WithTimeout(ctx, probeTimeout)
-		defer rcancel()
-		_, err = s.Conn.ReadDirContext(rctx, ".")
+	// M6：AcquireList 返回后先判 cctx 是否已过期（拨号吃满预算），过期则直接用
+	// 新预算做**唯一一次** ReadDirContext，不在超时后再重试一次造成双重超时。
+	probeCtx := cctx
+	if cctx.Err() != nil {
+		// 拨号吃满预算但会话建出来了：用新预算复核（仍以调用方 ctx 为父）。
+		var cancel context.CancelFunc
+		probeCtx, cancel = context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
 	}
+	_, err = s.Conn.ReadDirContext(probeCtx, ".")
 	p.Release(s, err == nil)
 	return err == nil
 }

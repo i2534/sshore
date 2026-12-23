@@ -27,6 +27,19 @@
   /* 强调色/危险色底上的文字色，统一避免各处硬编码 #fff */
   --on-accent: #fff;
   --on-danger: #fff;
+  /* 右键菜单语义色（N2）：面板与不同类别菜单项拉开底色，hover 再加深一档 */
+  --menu-panel: #24344f;
+  --menu-item: #2e3d59;
+  --menu-item-normal: #2e3d59;
+  --menu-item-transfer: #1d4d7a;
+  --menu-item-edit: #3d5228;
+  --menu-item-danger: #5b2226;
+  --menu-item-hover: #3d547a;
+  --menu-item-normal-hover: #3d547a;
+  --menu-item-transfer-hover: #2a6aa8;
+  --menu-item-edit-hover: #4d6335;
+  --menu-item-danger-hover: #8a3236;
+  --menu-item-disabled: #26334a;
   /* 字号层级（每个都随 --ui-scale 缩放，使“字号”设置全局生效） */
   --fs-11: calc(11px * var(--ui-scale));
   --fs-12: calc(12px * var(--ui-scale));
@@ -56,6 +69,18 @@
   --warning: #d97706;
   --danger: #dc2626;
   --seed: #d97706;
+  --menu-panel: #ffffff;
+  --menu-item: #f1f5f9;
+  --menu-item-normal: #f1f5f9;
+  --menu-item-transfer: #dbeafe;
+  --menu-item-edit: #eef7dd;
+  --menu-item-danger: #fee2e2;
+  --menu-item-hover: #dbe4f0;
+  --menu-item-normal-hover: #dbe4f0;
+  --menu-item-transfer-hover: #bfdbfe;
+  --menu-item-edit-hover: #d9e8c0;
+  --menu-item-danger-hover: #fecaca;
+  --menu-item-disabled: #e8ecf1;
   color-scheme: light;
 }
 

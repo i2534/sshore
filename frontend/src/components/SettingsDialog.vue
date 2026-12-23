@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch } from 'vue'
+import { ref, watch, nextTick } from 'vue'
 import { GetAppInfo } from '../../wailsjs/go/main/App'
 import { useSettingsStore, THEMES, FONT_SCALES, LATIN_FONTS, CJK_FONTS } from '../stores/settings'
 import UpdateSection from './UpdateSection.vue'
@@ -7,6 +7,7 @@ import UpdateSection from './UpdateSection.vue'
 const props = defineProps({ visible: Boolean })
 const emit = defineEmits(['close'])
 const store = useSettingsStore()
+const overlayRef = ref(null)
 const saving = ref(false)
 const err = ref('')
 const appInfo = ref({ name: '', version: '', repo: '' })
@@ -15,7 +16,7 @@ async function loadAppInfo() {
   try { appInfo.value = await GetAppInfo() } catch (e) { appInfo.value = { name: 'SSHore', version: '', repo: '' } }
 }
 
-watch(() => props.visible, (v) => { if (v) { err.value = ''; loadAppInfo() } })
+watch(() => props.visible, (v) => { if (v) { err.value = ''; loadAppInfo(); nextTick(() => { if (overlayRef.value && overlayRef.value.focus) overlayRef.value.focus() }) } })
 
 // 任一设置变更：立即应用（根节点）+ 落盘。忽略初次挂载/关闭时的赋值。
 // 注意：更新源是自由文本，**不得**放进这里 —— 逐键落盘会产生并发 save（无序号）丢输入；
@@ -34,7 +35,7 @@ watch(
 </script>
 
 <template>
-  <div v-if="visible" class="ui-overlay">
+  <div v-if="visible" ref="overlayRef" class="ui-overlay" tabindex="-1" @keydown.stop>
     <div class="dialog" role="dialog" aria-label="设置">
       <div class="dhead">
         <div class="dtitle">设置</div>

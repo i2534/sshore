@@ -260,12 +260,15 @@ func TestShortIDBoundaryAndNonASCII(t *testing.T) {
 	if got := PartName("/d/a.txt", "12345678"); !strings.Contains(got, "12345678-") {
 		t.Fatalf("恰好 8 字符 id 必须原样，got %q", got)
 	}
-	// 非 ASCII：按 rune 截断，不得切断 UTF-8（9 个汉字截为前 8 个，结果必须是合法 UTF-8）
+	// M3：非 ASCII 与路径分隔符一律净化，只保留 [A-Za-z0-9_-]；全被剔除时回落 anon。
 	got := PartName("/d/a.txt", "一二三四五六七八九")
-	if !strings.Contains(got, "一二三四五六七八-") {
-		t.Fatalf("多字节 id 必须按 rune 截断，got %q", got)
+	if !strings.Contains(got, "anon-") {
+		t.Fatalf("非 ASCII id 净化后为空必须回落 anon，got %q", got)
 	}
 	if !utf8.ValidString(got) {
 		t.Fatalf("截断后必须仍是合法 UTF-8，got %q", got)
+	}
+	if got := PartName("/d/a.txt", "ab/c\\d..e"); !strings.Contains(got, "abcde-") {
+		t.Fatalf("id 含分隔符/点必须净化为 abcde，got %q", got)
 	}
 }

@@ -175,6 +175,28 @@ func TestParseInvalidPortReturnsError(t *testing.T) {
 	}
 }
 
+// L3：端口范围 1-65535；-D 仅允许 1 或 2 个分段。
+func TestParsePortRangeAndDynamicSegments(t *testing.T) {
+	bad := []string{
+		`ssh -L 0:localhost:80 host`,
+		`ssh -L 65536:localhost:80 host`,
+		`ssh -L 8080:localhost:0 host`,
+		`ssh -L 8080:localhost:80 -p 0 host`,
+		`ssh -L 8080:localhost:80 -p 70000 host`,
+		`ssh -D 0 host`,
+		`ssh -D 127.0.0.1:1080:extra host`,
+		`ssh -D 127.0.0.1:1080:extra:more host`,
+	}
+	for _, cmd := range bad {
+		if _, err := Parse(cmd); err == nil {
+			t.Fatalf("Parse(%q) 必须返回错误", cmd)
+		}
+	}
+	if _, err := Parse(`ssh -D 127.0.0.1:1080 host`); err != nil {
+		t.Fatalf("-D 两分段应允许: %v", err)
+	}
+}
+
 // 空目标主机(`-L 23080::3080`)必须拒绝导入——它是历史坏规则的根源:
 // ssh 解析空主机名失败 → 连接即 RST 而进程不退出 → 界面误报 connected。
 func TestParseRejectsEmptyTargetHost(t *testing.T) {

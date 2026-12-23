@@ -26,14 +26,21 @@ func randHex(n int) string {
 }
 
 func shortID(id string) string {
-	if id == "" {
+	// M3：仅保留 [A-Za-z0-9_-]，剔除路径分隔符与非法文件名字符；净化后为空回落 anon。
+	var b strings.Builder
+	for _, r := range id {
+		if r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if len(s) > 8 {
+		s = s[:8]
+	}
+	if s == "" {
 		return "anon"
 	}
-	r := []rune(id)
-	if len(r) > 8 {
-		r = r[:8]
-	}
-	return string(r)
+	return s
 }
 
 // PartName 返回 <target> + 中缀 + <短id>-<随机>；过长时退化为同目录短名。
@@ -140,9 +147,10 @@ func validatePartPathForTarget(part, target string, remote bool) error {
 		if suffix == "" || strings.HasPrefix(suffix, "bak-") {
 			return fmt.Errorf("PartPath %q 不是合法的内部 .part 命名", part)
 		}
-		// 与 PartName/PartNameRemote 的最短常规名长度比较（id 为空时 shortID 为 "anon"）；
-		// 常规名放得下时不应出现退化短名，否则可以拿短名冒充任意目标的 .part。
-		if len(cleanTarget)+len(PartMarker)+len("anon")+1+len("000000") <= partNameMax {
+		// M2：精确判定 —— 退化短名 partBase 的长度恰为常规名相对目标的后缀长度
+		// （PartMarker+shortID+"-"+rand），故 len(cleanTarget)+len(partBase) 就是
+		// 同一 id 下常规名的精确长度；放得下时不应出现退化短名。
+		if len(cleanTarget)+len(partBase) <= partNameMax {
 			return fmt.Errorf("PartPath %q 是退化短名，但目标 %q 未达长度退化条件", part, target)
 		}
 		return nil

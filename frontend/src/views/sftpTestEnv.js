@@ -2,7 +2,7 @@
 // 真实部分：vue 响应式 API、三个 Pinia store 工厂、全部纯函数 utils（与生产同源）。
 // 替身部分：IPC 绑定（调用方 vi.mock 后把命名空间传进来）、EventsOn、生命周期钩子、window/document。
 // 生命周期钩子收集到 hooks 里，测试可手动触发 onMounted 回调来验证启动恢复顺序（V2）。
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { useLogStore } from '../stores/logs'
 import { useLocationsStore } from '../stores/locations'
 import { useSftpUIStore } from '../stores/sftpui'
@@ -19,12 +19,13 @@ import { payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto 
 import { setSystemDropHandler } from '../utils/systemDrop'
 import { resolvePathInput, REMOTE_HOME } from '../utils/pathbar'
 import { resolveRemoteTarget } from '../utils/remotepath'
+import { BOTTOM_TAB_DEBOUNCE_MS, shouldReplacePending, isTransferSummaryLog } from '../utils/bottomtab'
 
 export function makeSftpEnv({ App, EventsOn, hooks, win, doc, overrides = {} }) {
   const h = hooks || { mounted: [], unmounted: [], activated: [], deactivated: [] }
   return {
     // vue 响应式用真的（不依赖 DOM）
-    ref, reactive, computed,
+    ref, reactive, computed, watch,
     // 生命周期替身：收集回调，测试手动触发
     onMounted: (fn) => h.mounted.push(fn),
     onUnmounted: (fn) => h.unmounted.push(fn),
@@ -44,6 +45,7 @@ export function makeSftpEnv({ App, EventsOn, hooks, win, doc, overrides = {} }) 
     pushTransfer, cancelPendingBatch, abortPendingForHost,
     payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto,
     setSystemDropHandler, resolvePathInput, REMOTE_HOME, resolveRemoteTarget,
+    BOTTOM_TAB_DEBOUNCE_MS, shouldReplacePending, isTransferSummaryLog,
     // DOM 替身（showMenu 读 innerWidth/innerHeight；onFilesDropped 读 querySelector）
     window: win,
     document: doc,

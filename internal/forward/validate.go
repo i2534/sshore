@@ -22,6 +22,10 @@ func ValidateTunnel(t config.Tunnel) error {
 	if t.ListenPort <= 0 || t.ListenPort > 65535 {
 		return fmt.Errorf("listen port must be 1-65535, got %d", t.ListenPort)
 	}
+	// L3：SSH 端口（-p）范围校验；0 表示默认端口，允许。
+	if t.Port < 0 || t.Port > 65535 {
+		return fmt.Errorf("port must be 0-65535, got %d", t.Port)
+	}
 	switch t.Mode {
 	case "local", "remote":
 		if t.TargetHost == "" {
