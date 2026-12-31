@@ -233,7 +233,7 @@ func (a *App) startup(ctx context.Context) {
 		Goos: gosruntime.GOOS, Goarch: gosruntime.GOARCH,
 		Version: Version, ExePath: exePath(),
 		Doer: &http.Client{Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			Proxy: update.ProxyFunc(func() string { return a.appSettings().UpdateProxy }),
 			DialContext: (&net.Dialer{
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,

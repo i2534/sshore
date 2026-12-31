@@ -29,6 +29,7 @@ type AppSettings struct {
 	UpdateCheckIntervalHours int    `toml:"update_check_interval_hours" json:"update_check_interval_hours"` // 轮询间隔（小时）：0=用户显式关闭轮询
 	UpdateSkippedVersion     string `toml:"update_skipped_version" json:"update_skipped_version"`           // 跳过此版本（存 Base 形式，如 0.7.0）
 	UpdateSource             string `toml:"update_source" json:"update_source"`                             // 自定义更新源（仅 http(s)://）
+	UpdateProxy              string `toml:"update_proxy" json:"update_proxy"`                               // 可选代理地址（http/https/socks5/socks5h:// 或 host:port；空=跟随系统）
 }
 
 // Normalize 兜底无效设置：主题缺省为跟随系统、字号系数非法时回退到 1，
@@ -68,6 +69,15 @@ func (s *AppSettings) Normalize() {
 	s.UpdateSource = strings.TrimSpace(s.UpdateSource)
 	if s.UpdateSource != "" && !strings.HasPrefix(s.UpdateSource, "http://") && !strings.HasPrefix(s.UpdateSource, "https://") {
 		s.UpdateSource = ""
+	}
+	// 更新代理：允许 http:// / https:// / socks5:// / socks5h:// 或省略协议的 host:port；其它协议清空。
+	s.UpdateProxy = strings.TrimSpace(s.UpdateProxy)
+	if s.UpdateProxy != "" && strings.Contains(s.UpdateProxy, "://") {
+		low := strings.ToLower(s.UpdateProxy)
+		if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") &&
+			!strings.HasPrefix(low, "socks5://") && !strings.HasPrefix(low, "socks5h://") {
+			s.UpdateProxy = ""
+		}
 	}
 	// 跳过版本存 Base 形式（去空白与 v 前缀），与 update.Base(rel.Tag)==update.Base(cfg.Skipped) 对齐；
 	// spec §6：只允许 [0-9A-Za-z.+-] 字符集，含其它字符（空格/分号/中文等）一律清空，

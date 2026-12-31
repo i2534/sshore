@@ -94,6 +94,7 @@ export const useSettingsStore = defineStore('settings', {
     updateCheckIntervalHours: 12,
     updateSkippedVersion: '',
     updateSource: '',
+    updateProxy: '',
     loaded: false,
   }),
   actions: {
@@ -112,6 +113,7 @@ export const useSettingsStore = defineStore('settings', {
       this.updateCheckIntervalHours = Number.isFinite(Number(s.update_check_interval_hours)) ? Number(s.update_check_interval_hours) : 12
       this.updateSkippedVersion = s.update_skipped_version || ''
       this.updateSource = s.update_source || ''
+      this.updateProxy = s.update_proxy || ''
       this.loaded = true
       this.apply()
       this.ensureSystemListener()
@@ -131,6 +133,7 @@ export const useSettingsStore = defineStore('settings', {
           update_check_interval_hours: this.updateCheckIntervalHours,
           update_skipped_version: this.updateSkippedVersion,
           update_source: this.updateSource,
+          update_proxy: this.updateProxy,
         })
       })
     },
@@ -140,6 +143,7 @@ export const useSettingsStore = defineStore('settings', {
       this.updateCheckIntervalHours = 12
       this.updateSkippedVersion = ''
       this.updateSource = ''
+      this.updateProxy = ''
     },
     // 把当前状态写到根节点（data-theme / --ui-scale / --font-latin / --font-cjk）
     apply() {

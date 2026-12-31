@@ -33,6 +33,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useUpdateStore } from "../stores/update";
 import { useSettingsStore } from "../stores/settings";
 import { stateLabel, statusMessage, actions, progressPercent, progressText } from "../utils/update";
+import { renderMarkdown } from "../utils/markdown";
 import AppDialog from "./AppDialog.vue";
 
 const update = useUpdateStore();
@@ -96,6 +97,18 @@ function needsHttpsHint(source) {
   }
 }
 const httpsHint = computed(() => needsHttpsHint(settings.updateSource));
+function hasInvalidProxyScheme(proxy) {
+  const s = String(proxy || "").trim();
+  if (!s || !s.includes("://")) return false;
+  const low = s.toLowerCase();
+  return !(
+    low.startsWith("http://") ||
+    low.startsWith("https://") ||
+    low.startsWith("socks5://") ||
+    low.startsWith("socks5h://")
+  );
+}
+const proxyHint = computed(() => hasInvalidProxyScheme(settings.updateProxy));
 
 // 更新说明与升级日志可能上千行：统一截断到 2000 字符（spec §12.1）。
 const EXCERPT_LIMIT = 2000;
@@ -104,6 +117,7 @@ function excerpt(text) {
   return s.length > EXCERPT_LIMIT ? s.slice(0, EXCERPT_LIMIT) + "…" : s;
 }
 const notesExcerpt = computed(() => excerpt(update.info.notes));
+const notesHtml = computed(() => renderMarkdown(notesExcerpt.value));
 const logExcerpt = computed(() => excerpt(update.info.pending_log));
 
 // 失败详情：动作失败落 store.error，或后端快照带 error / pending_log / 人工升级提示。
@@ -177,10 +191,10 @@ async function confirmApply() {
         <span class="pct">{{ progressLabel }}</span>
       </div>
 
-      <details v-if="notesExcerpt || publishedAt">
+      <details v-if="notesHtml || publishedAt">
         <summary>更新说明</summary>
         <p v-if="publishedAt" class="meta">发布于 {{ publishedAt }}</p>
-        <pre v-if="notesExcerpt">{{ notesExcerpt }}</pre>
+        <div v-if="notesHtml" class="notes-md" v-html="notesHtml" />
       </details>
 
       <div class="btns">
@@ -220,8 +234,20 @@ async function confirmApply() {
       />
       <button class="link" @click="resetSource()">恢复默认</button>
     </div>
+    <div class="field">
+      <label for="update-proxy">代理地址</label>
+      <input
+        id="update-proxy"
+        v-model="settings.updateProxy"
+        placeholder="留空跟随系统代理（如 socks5://127.0.0.1:10808）"
+        @input="commitSource"
+        @change="commitSource.flush"
+        @keyup.enter="commitSource.flush"
+      />
+    </div>
     <p v-if="settings.updateSkippedVersion" class="meta">已跳过版本：{{ settings.updateSkippedVersion }}（只读）</p>
     <p v-if="httpsHint" class="warn">非本机地址必须使用 https。</p>
+    <p v-if="proxyHint" class="warn">代理地址仅支持 http://、https://、socks5://、socks5h:// 或 host:port。</p>
     <p v-if="commitError" class="warn">保存失败：{{ commitError }}</p>
     <AppDialog
       :visible="confirmApplyOpen"
@@ -251,7 +277,35 @@ async function confirmApply() {
 .update details { margin: 0 0 8px; }
 .update details summary { cursor: pointer; color: var(--text-dim); font-size: var(--fs-12); }
 .update details .meta { color: var(--text-dim); font-size: var(--fs-12); margin: 6px 0 4px; }
-.update details pre { white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; font-size: var(--fs-12); background: var(--bg-elev); border: 1px solid var(--border); border-radius: 5px; padding: 8px 10px; color: var(--text-dim); margin: 4px 0 0; }
+.update .notes-md {
+  max-height: 240px;
+  overflow: auto;
+  font-size: var(--fs-12);
+  line-height: 1.55;
+  color: var(--text-dim);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 8px 10px;
+  margin: 4px 0 0;
+  word-break: break-word;
+}
+.update .notes-md :deep(h4),
+.update .notes-md :deep(h5) { margin: 8px 0 4px; font-size: var(--fs-12); font-weight: 600; color: var(--text); }
+.update .notes-md :deep(h4:first-child),
+.update .notes-md :deep(h5:first-child) { margin-top: 0; }
+.update .notes-md :deep(p) { margin: 0 0 6px; }
+.update .notes-md :deep(p:last-child) { margin-bottom: 0; }
+.update .notes-md :deep(ul),
+.update .notes-md :deep(ol) { margin: 0 0 6px; padding-left: 18px; }
+.update .notes-md :deep(li) { margin: 2px 0; }
+.update .notes-md :deep(strong) { color: var(--text); font-weight: 600; }
+.update .notes-md :deep(blockquote) { margin: 4px 0 6px; padding: 4px 8px; border-left: 2px solid var(--accent); background: var(--surface); border-radius: 0 4px 4px 0; }
+.update .notes-md :deep(code) { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--fs-11); background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; color: var(--text); }
+.update .notes-md :deep(pre) { margin: 4px 0 6px; padding: 6px 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 4px; overflow: auto; }
+.update .notes-md :deep(pre code) { background: none; border: none; padding: 0; }
+.update .notes-md :deep(a) { color: var(--accent); text-decoration: none; word-break: break-all; }
+.update .notes-md :deep(a:hover) { text-decoration: underline; }
 .update .btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
 /* 与 SettingsDialog 的 .field 同一套列宽：标签列固定 108px，所有控件左边界对齐。
    选择器用 label[for] 限定，否则「自动检查更新」那个复选框 label 也会被撑到 108px 而换行。 */

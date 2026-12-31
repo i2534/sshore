@@ -220,12 +220,14 @@ describe('settings store 更新字段（Task 15）', () => {
     s.updateCheckIntervalHours = 48
     s.updateSkippedVersion = '0.9.0'
     s.updateSource = 'https://mirror.example.com'
+    s.updateProxy = 'socks5://127.0.0.1:10808'
     await s.save()
     expect(backend.saved.at(-1)).toMatchObject({
       update_check_auto: false,
       update_check_interval_hours: 48,
       update_skipped_version: '0.9.0',
       update_source: 'https://mirror.example.com',
+      update_proxy: 'socks5://127.0.0.1:10808',
     })
   })
 
@@ -257,11 +259,13 @@ describe('settings store 更新字段（Task 15）', () => {
     s.updateCheckIntervalHours = 168
     s.updateSkippedVersion = '0.9.0'
     s.updateSource = 'https://mirror.example.com'
+    s.updateProxy = 'http://127.0.0.1:10809'
     s.resetUpdateSettings()
     expect(s.updateCheckAuto).toBe(true)
     expect(s.updateCheckIntervalHours).toBe(12)
     expect(s.updateSkippedVersion).toBe('')
     expect(s.updateSource).toBe('')
+    expect(s.updateProxy).toBe('')
   })
 })
 

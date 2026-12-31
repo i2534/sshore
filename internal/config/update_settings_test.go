@@ -100,3 +100,27 @@ func TestUpdateSettingsRoundTripThroughSaveLoad(t *testing.T) {
 		t.Fatalf("update_check_interval_hours=0（显式关闭轮询）必须持久化, got %d", got.App.UpdateCheckIntervalHours)
 	}
 }
+
+func TestUpdateProxyNormalize(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"空值保持", "   ", ""},
+		{"http 代理保留", " http://127.0.0.1:10809 ", "http://127.0.0.1:10809"},
+		{"socks5 代理保留", "socks5://127.0.0.1:10808", "socks5://127.0.0.1:10808"},
+		{"socks5h 代理保留", "SOCKS5H://127.0.0.1:10808", "SOCKS5H://127.0.0.1:10808"},
+		{"裸 host:port 保留", " 127.0.0.1:7890 ", "127.0.0.1:7890"},
+		{"非法协议清空", "ftp://127.0.0.1:21", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := AppSettings{UpdateProxy: c.in, UpdateCheckIntervalHours: 12}
+			s.Normalize()
+			if s.UpdateProxy != c.want {
+				t.Fatalf("UpdateProxy=%q, want %q", s.UpdateProxy, c.want)
+			}
+		})
+	}
+}

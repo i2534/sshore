@@ -26,6 +26,7 @@
   update_check_auto = true         # 启动及定时自动检查更新
   update_check_interval_hours = 12 # 12 | 24 | 48 | 168 | 0（关闭轮询）
   update_source = ""               # 留空默认 GitHub API，可填镜像源
+  update_proxy = ""                # 可选代理（http/https/socks5/socks5h:// 或 host:port；留空跟随系统代理）
   update_skipped_version = ""      # 已跳过版本（由更新界面维护）
 
 [[tunnels]]                        # SSH 端口转发规则（-L / -R / -D）
@@ -90,6 +91,7 @@ SSHORE_SFTP_TRANSPORT=batch sshore    # 临时回退旧后端
 - 默认更新源为 `https://api.github.com/repos/i2534/sshore`（请求 `<source>/releases/latest`）。
 - 自定义更新源必须提供 GitHub 兼容 JSON；非本机地址仅允许 `https://`（仅 `127.0.0.1` / `localhost` / `::1` 允许 `http://`）。
 - **下载可靠性**：内置 `DialContext` / TLS / 响应头超时与 HTTP/2 支持，支持 **HTTP Range 断点续传**（服务端不支持时自动重下）、**premature EOF 检测** 与 **指数退避重试**（最多 4 次重试）。
+- **代理支持**：默认按「环境变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`）→ 系统代理（Windows 注册表 / Linux GNOME `gsettings`）」自动走代理；也可在「设置 → 更新 → 代理地址」（`update_proxy`）手动指定 `http://`、`https://`、`socks5://`、`socks5h://` 或 `host:port`。本机 loopback 地址始终直连。
 - **完整性校验**：下载后校验 `checksums.txt`（SHA256），安装前再次校验 sidecar；不受信的跨源重定向会被直接拒绝。
 - **开发构建**：`Version` 为 `dev` 或 `git describe` 非 tag 版本时自动跳过后台检查，仍可手动点「立即检查更新」。
 

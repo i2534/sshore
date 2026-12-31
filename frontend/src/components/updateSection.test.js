@@ -111,8 +111,21 @@ describe("UpdateSection SSR", () => {
       expect(html).toContain(label);
     }
     expect(html).toContain('id="update-source"');
+    expect(html).toContain('id="update-proxy"');
     expect(html).toContain("恢复默认");
     expect(html).toContain("自动检查更新");
+  });
+
+  it("代理地址协议非法时给出提示，合法协议或裸 host:port 不提示", async () => {
+    const bad = await render(({ settings }) => {
+      settings.updateProxy = "ftp://127.0.0.1:21";
+    });
+    expect(bad).toContain("代理地址仅支持");
+
+    for (const okProxy of ["", "http://127.0.0.1:10809", "socks5://127.0.0.1:10808", "127.0.0.1:7890"]) {
+      const html = await render(({ settings }) => { settings.updateProxy = okProxy; });
+      expect(html, okProxy + " 不应报代理协议错误").not.toContain("代理地址仅支持");
+    }
   });
 
   it("非 https 的自定义更新源给风险提示", async () => {
@@ -141,6 +154,20 @@ describe("UpdateSection SSR", () => {
     const detail = html.slice(html.indexOf("<details"), html.indexOf("</details>"));
     expect(detail).toContain("发布于 2026-09-19 00:00 UTC");
     expect(detail).toContain("修复若干问题");
+  });
+
+  it("更新说明按安全 Markdown 渲染标题/列表/加粗，并转义原始 script 标签", async () => {
+    const html = await render(({ update }) => {
+      update.info = info({
+        state: "available", latest: "v1.0.1",
+        notes: "## 修复\n- **确认弹窗** 修复\n<script>alert(1)</script>",
+      });
+    });
+    const detail = html.slice(html.indexOf("<details"), html.indexOf("</details>"));
+    expect(detail).toContain("<h4>修复</h4>");
+    expect(detail).toContain("<ul><li><strong>确认弹窗</strong> 修复</li></ul>");
+    expect(detail).not.toContain("<script>");
+    expect(detail).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
   });
 
   it("published_at 缺失或非法时不渲染日期行（不出现 NaN）", async () => {

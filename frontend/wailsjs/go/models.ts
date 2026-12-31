@@ -223,6 +223,7 @@ export namespace config {
 	    update_check_interval_hours: number;
 	    update_skipped_version: string;
 	    update_source: string;
+	    update_proxy: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new AppSettings(source);
@@ -241,6 +242,7 @@ export namespace config {
 	        this.update_check_interval_hours = source["update_check_interval_hours"];
 	        this.update_skipped_version = source["update_skipped_version"];
 	        this.update_source = source["update_source"];
+	        this.update_proxy = source["update_proxy"];
 	    }
 	}
 	export class Bookmark {
