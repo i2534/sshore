@@ -2,8 +2,24 @@ package update
 
 import (
 	"net/http"
+	"runtime"
 	"testing"
 )
+
+func clearProxyEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+	// Windows 环境变量大小写不敏感，再设小写 "" 会把上面刚设的大写变量清空。
+	if runtime.GOOS != "windows" {
+		t.Setenv("http_proxy", "")
+		t.Setenv("https_proxy", "")
+		t.Setenv("no_proxy", "")
+		t.Setenv("all_proxy", "")
+	}
+}
 
 func TestParseWinProxyServer(t *testing.T) {
 	cases := []struct {
@@ -56,14 +72,8 @@ func TestMatchesProxyBypass(t *testing.T) {
 }
 
 func TestSystemProxyEnvAndLoopback(t *testing.T) {
-	t.Setenv("HTTP_PROXY", "")
-	t.Setenv("HTTPS_PROXY", "")
-	t.Setenv("http_proxy", "")
-	t.Setenv("https_proxy", "")
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
+	clearProxyEnv(t)
 	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
-	t.Setenv("all_proxy", "")
 
 	// loopback 绝不走代理
 	reqLocal, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8123/releases/latest", nil)
@@ -89,14 +99,8 @@ func TestSystemProxyEnvAndLoopback(t *testing.T) {
 }
 
 func TestProxyFuncOverrideAndFallback(t *testing.T) {
-	t.Setenv("HTTP_PROXY", "")
-	t.Setenv("HTTPS_PROXY", "")
-	t.Setenv("http_proxy", "")
-	t.Setenv("https_proxy", "")
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
+	clearProxyEnv(t)
 	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
-	t.Setenv("all_proxy", "")
 
 	reqRemote, _ := http.NewRequest(http.MethodGet, "https://github.com/i2534/sshore/releases/latest", nil)
 	reqLocal, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8123/releases/latest", nil)
