@@ -5,9 +5,18 @@
 // 优先级：1 pendingPath（非空） > 2 pendingHome > 3 记忆路径 > 4 home
 // fromMemory 只在采用记忆路径时为 true，供 §6.5 的"记忆路径失效则回落 home"判定使用。
 
+export function expandRemoteTilde(path, home) {
+  const base = home || '/'
+  if (path === '~') return base
+  if (typeof path === 'string' && path.startsWith('~/')) {
+    return posixJoin(base, path.slice(2))
+  }
+  return path
+}
+
 export function resolveRemoteTarget({ pendingPath, pendingHome, remembered, home } = {}) {
   // 空串 = 未指定：工具栏「连接」主流程恒传 pendingPath: ''（F16）。
-  if (pendingPath) return { path: pendingPath, fromMemory: false }
+  if (pendingPath) return { path: expandRemoteTilde(pendingPath, home), fromMemory: false }
   // D15：「主目录」是显式标志，不能再依赖"空 pendingPath = home"的隐含约定。
   if (pendingHome) return { path: home, fromMemory: false }
   if (remembered) return { path: remembered, fromMemory: true }

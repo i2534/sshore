@@ -13,7 +13,7 @@ const backend = vi.hoisted(() => ({
   listeners: new Map(), // 事件名 -> handler[]
 }));
 
-vi.mock("../../wailsjs/go/main/App", () => {
+vi.mock("../../wailsjs/go/app/App", () => {
   const rec = (name, snapshot) => async (...args) => {
     backend.calls.push([name, ...args]);
     const fail = backend.fail && backend.fail[name];

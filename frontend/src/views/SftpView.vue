@@ -1,6 +1,6 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
-import { ListHosts, SftpList, SftpGet, SftpGetDir, SftpPut, SftpPutRecursive, SftpRemoveRecursive, SftpMove, SftpRemove, SftpMkdir, SftpRename, SftpConnect, SftpDisconnect, SftpConnected, SftpProbe, SftpTransferCancel, ListLocal, DeleteLocal, MkdirLocal, RenameLocal, StatLocal, PickLocalFile, CopyLocal, StatPaths, Cwd, SftpHome, ClipboardFileSupport, ClipboardTempDir, CopyFilesToClipboard } from '../../wailsjs/go/main/App'
+import { ListHosts, SftpList, SftpGet, SftpGetDir, SftpPut, SftpPutRecursive, SftpRemoveRecursive, SftpMove, SftpRemove, SftpMkdir, SftpRename, SftpConnect, SftpDisconnect, SftpConnected, SftpProbe, SftpTransferCancel, ListLocal, DeleteLocal, MkdirLocal, RenameLocal, StatLocal, PickLocalFile, CopyLocal, StatPaths, Cwd, SftpHome, ClipboardFileSupport, ClipboardTempDir, CopyFilesToClipboard } from '../../wailsjs/go/app/App'
 import { useLogStore } from '../stores/logs'
 import { useLocationsStore } from '../stores/locations'
 import { useSftpUIStore } from '../stores/sftpui'
@@ -12,6 +12,7 @@ import ContextMenu from '../components/ContextMenu.vue'
 import MenuSubmenu from '../components/MenuSubmenu.vue'
 import AppDialog from '../components/AppDialog.vue'
 import ConflictDialog from '../components/ConflictDialog.vue'
+import AppIcon from '../components/AppIcon.vue'
 import * as sel from '../utils/selection'
 import { copyTargetNames, copyPayload } from '../utils/copy'
 import { join as localJoin, parentOf as localParent, joinRel, splitPath, validateEntryName } from '../utils/localpath'
@@ -25,7 +26,7 @@ import { payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto 
 import { setSystemDropHandler } from '../utils/systemDrop'
 import { EventsOn } from '../../wailsjs/runtime/runtime'
 import { resolvePathInput, REMOTE_HOME } from '../utils/pathbar'
-import { resolveRemoteTarget, posixJoin, posixParentOf } from '../utils/remotepath'
+import { resolveRemoteTarget, expandRemoteTilde, posixJoin, posixParentOf } from '../utils/remotepath'
 import { BOTTOM_TAB_DEBOUNCE_MS, shouldReplacePending, isTransferSummaryLog } from '../utils/bottomtab'
 import { useConfirmDialog } from '../composables/useConfirmDialog'
 import { useVerticalSplitter } from '../composables/useVerticalSplitter'
@@ -304,6 +305,16 @@ async function goRemoteHome() {
   return goRemote(home)
 }
 
+async function goRemoteTilde(path) {
+  if (!host.value) { err('请先选择主机'); return }
+  const h = host.value
+  if (!connected.value) { pendingPath.value = path; await connect(); return }
+  let home = '/'
+  try { home = await SftpHome(h) } catch (e) { await remoteOpFailed(e, h); return }
+  if (host.value !== h) return
+  return goRemote(expandRemoteTilde(path, home))
+}
+
 // 面板头路径栏提交（唯一入口是 FilePane 的 @navigate）。
 async function onNavigate(pane, raw) {
   const r = resolvePathInput({
@@ -328,6 +339,7 @@ async function onNavigate(pane, raw) {
     return
   }
   if (pane === 'local') return goLocal(r.path)
+  if (r.path.startsWith(REMOTE_HOME + '/')) return goRemoteTilde(r.path)
   return goRemote(r.path)
 }
 
@@ -336,6 +348,7 @@ async function onNavigate(pane, raw) {
 async function pickPosition(pane, path) {
   if (pane === 'local') return goLocal(path)
   if (path === REMOTE_HOME) return goRemoteHome()
+  if (path.startsWith(REMOTE_HOME + '/')) return goRemoteTilde(path)
   if (host.value && connected.value) return goRemote(path)
   pendingPath.value = path
   await connect()
@@ -874,10 +887,10 @@ onUnmounted(() => {
       <select v-model="host" @change="onHostChange">
         <option v-for="h in hosts" :key="h" :value="h">{{ h }}</option>
       </select>
-      <button v-if="!connected" @click="connect" :disabled="!host">🔌 连接</button>
-      <button v-else @click="disconnect">⏏ 断开</button>
+      <button v-if="!connected" class="primary" @click="connect" :disabled="!host"><AppIcon name="plug" :size="13" /><span>连接</span></button>
+      <button v-else @click="disconnect"><AppIcon name="unplug" :size="13" /><span>断开</span></button>
       <!-- 工具栏刷新刷两侧，本地半边未连接也能刷 ⇒ 这里**刻意不带 :disabled**（spec §5.1/§5.4） -->
-      <button @click="refreshAll">🔄 刷新</button>
+      <button @click="refreshAll"><AppIcon name="refresh" :size="13" />刷新</button>
       <label class="hidden-toggle">
         <input type="checkbox" v-model="showAll" /> 显示隐藏文件
       </label>
@@ -901,6 +914,7 @@ onUnmounted(() => {
       </div>
       <div class="pane-wrap" data-pane="remote" :class="{ 'drop-hover': hoverPane === 'remote' }" @dragenter.prevent @dragover.prevent="onPaneDragOver('remote')" @drop.prevent="onPaneDrop('remote', { event: $event })">
         <FilePane title="远程" :path="remotePath" :items="visibleRemoteItems" :sel-keys="[...remoteSelection.keys]" :anchor="remoteSelection.anchor"
+          :empty-hint="!connected ? '未连接远程主机，请在左上角选择主机并点击「连接」' : ''"
           :show-hidden="showAll" :loading="remoteLoading" :actions="actionsFor('remote')" :hidden-selected="hiddenFor('remote')"
           :presets="locations.presetsForPane('remote', host)"
           :bookmarks="locations.bookmarksForPane('remote', host)" :recents="locations.recentsForPane('remote', host)" :bookmarked="bookmarkedFor('remote')"
@@ -1000,11 +1014,14 @@ onUnmounted(() => {
 .pane-wrap { flex: 1; display: flex; min-width: 0; }
 /* 系统拖入悬停提示（spec R3 的「拖入期间高亮，让用户确认落点」）：落点回退靠它可见 */
 .pane-wrap.drop-hover { outline: 2px dashed var(--accent); outline-offset: -2px; border-radius: 4px; }
-.splitter { height: 7px; flex: none; cursor: row-resize; background: var(--bg-elev); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.splitter { height: 7px; flex: none; cursor: row-resize; position: relative; background: transparent; border-top: 1px solid transparent; border-bottom: 1px solid transparent; transition: background 0.15s, border-color 0.15s; }
+.splitter::after { content: ''; position: absolute; left: 50%; top: 50%; width: 36px; height: 3px; border-radius: 2px; background: var(--border-strong); transform: translate(-50%, -50%); opacity: 0.6; transition: background 0.15s, opacity 0.15s; }
+.splitter:hover::after, .splitter:focus::after { background: var(--accent); opacity: 1; }
 .bottompane { flex: none; display: flex; flex-direction: column; overflow: hidden; }
-.bottomtabs { display: flex; gap: 6px; padding: 6px 8px 0; flex: none; }
-.bottomtabs button { height: auto; padding: 4px 12px; border-radius: 6px 6px 0 0; background: var(--surface); color: var(--text-dim); }
-.bottomtabs button.active { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.bottomtabs { display: flex; gap: 4px; padding: 6px 8px 0; flex: none; border-bottom: 1px solid var(--border); background: var(--bg-elev); }
+.bottomtabs button { height: auto; padding: 5px 12px; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; background: transparent; color: var(--text-dim); font-size: var(--fs-12); margin-bottom: -1px; }
+.bottomtabs button:hover:not(.active) { background: var(--surface); color: var(--text); }
+.bottomtabs button.active { background: var(--surface); border-color: var(--border); border-bottom-color: var(--surface); color: var(--accent); font-weight: 600; }
 .bottombody { flex: 1; min-height: 0; padding: 8px; }
 .tabbody { height: 100%; }
 .hidden-toggle { display: flex; align-items: center; gap: 4px; font-size: var(--fs-12); color: var(--text-dim); }

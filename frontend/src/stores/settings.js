@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { GetSettings, SetSettings, SyncWindowBackground } from '../../wailsjs/go/main/App'
+import { GetSettings, SetSettings, SyncWindowBackground } from '../../wailsjs/go/app/App'
 
 // —— 设置项选项（纯数据，便于单测） --------------------------------------------
 

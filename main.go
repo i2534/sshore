@@ -10,31 +10,36 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"sshore/internal/app"
 	"sshore/internal/forward"
 )
+
+// Version 由构建注入（-X main.Version=...），未注入时用默认值。
+var Version = "dev"
 
 //go:embed all:frontend/dist
 var assets embed.FS
 
 func main() {
-	app := NewApp()
+	app.Version = Version
+	a := app.NewApp()
 
 	err := wails.Run(&options.App{
-		Title:  appTitle(),
+		Title:  app.AppTitle(),
 		Width:  1100,
 		Height: 720,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		BackgroundColour: &options.RGBA{R: 27, G: 38, B: 54, A: 1},
+		BackgroundColour: &options.RGBA{R: 20, G: 25, B: 35, A: 1},
 		// 只开"接收系统文件拖入"；绝不设置 DisableWebViewDrop —— 那会全局关掉
 		// webview 的拖放接收，把本源拖入（HTML5 DnD）一起废掉（spec §13 R4）。
 		DragAndDrop: &options.DragAndDrop{
 			EnableFileDrop: true,
 		},
 		OnStartup: func(ctx context.Context) {
-			app.startup(ctx)
-			app.Init(func(e forward.Event) {
+			a.Startup(ctx)
+			a.Init(func(e forward.Event) {
 				runtime.EventsEmit(ctx, "log", e)
 			})
 			// 系统文件拖入走前端：App.vue 调用 JS 版 runtime.OnFileDrop 注册 webview 的
@@ -63,14 +68,14 @@ func main() {
 					return
 				case <-timer.C:
 				}
-				_ = app.AutoStartEnabled()
+				_ = a.AutoStartEnabled()
 			}()
 		},
 		OnShutdown: func(ctx context.Context) {
-			app.OnShutdown()
+			a.OnShutdown()
 		},
 		Bind: []interface{}{
-			app,
+			a,
 		},
 	})
 

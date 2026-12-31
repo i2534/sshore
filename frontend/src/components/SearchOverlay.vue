@@ -1,7 +1,7 @@
 <script setup>
 import { ref, watch, nextTick, onUnmounted } from 'vue'
 import { EventsOn } from '../../wailsjs/runtime/runtime'
-import { SftpSearch, LocalSearch, SearchCancel } from '../../wailsjs/go/main/App'
+import { SftpSearch, LocalSearch, SearchCancel } from '../../wailsjs/go/app/App'
 import { EMPTY_PATTERN_HINT, shouldSearch } from '../utils/searchbox'
 import { isImeCommit } from '../utils/pathbar'
 

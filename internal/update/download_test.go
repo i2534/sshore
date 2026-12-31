@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -127,5 +131,167 @@ func TestDownloadRefusesSymlinkDest(t *testing.T) {
 	got, _ := os.ReadFile(victim)
 	if string(got) != "ORIGINAL" {
 		t.Fatalf("符号链接目标被写穿: %q", got)
+	}
+}
+
+func TestDownloadResumesWithRangeAfterMidStreamDrop(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 64*1024) // 1 MiB
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		start := 0
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			s := strings.TrimSuffix(strings.TrimPrefix(rng, "bytes="), "-")
+			start, _ = strconv.Atoi(s)
+		}
+		if start > 0 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(payload)-1, len(payload)))
+			w.Header().Set("Content-Length", fmt.Sprint(len(payload)-start))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+			w.WriteHeader(http.StatusOK)
+		}
+		// 前两次中途截断（触发 premature EOF），第三次发完剩余全部字节。
+		chunkLen := len(payload) - start
+		if n <= 2 && chunkLen > 200*1024 {
+			chunkLen = 200 * 1024
+		}
+		_, _ = w.Write(payload[start : start+chunkLen])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if n <= 2 {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var seen []int64
+	dest := filepath.Join(t.TempDir(), "resumed.part")
+	err := (&Client{HTTP: srv.Client(), UserAgent: "sshore/test"}).Download(context.Background(), srv.URL, dest, DownloadOpt{
+		IdleTimeout:  5 * time.Second,
+		Throttle:     time.Millisecond,
+		MaxRetries:   3,
+		RetryBackoff: 10 * time.Millisecond,
+		Progress: func(done, total int64) {
+			mu.Lock()
+			defer mu.Unlock()
+			seen = append(seen, done)
+		},
+	})
+	if err != nil {
+		t.Fatalf("续传重试应成功: %v", err)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("期望 3 次请求（2 次中断 + 1 次续传完成），实际 %d", hits.Load())
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("续传结果与源数据不一致: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 1; i < len(seen); i++ {
+		if seen[i] < seen[i-1] {
+			t.Fatalf("进度应单调递增: %v", seen)
+		}
+	}
+}
+
+func TestDownloadFallsBackToFullRestartWhenRangeUnsupported(t *testing.T) {
+	payload := bytes.Repeat([]byte("abcdefghij"), 40*1024) // 400 KiB
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+		w.WriteHeader(http.StatusOK) // 故意忽略 Range，始终返回 200
+		if n == 1 {
+			_, _ = w.Write(payload[:100*1024])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "restart.part")
+	err := (&Client{HTTP: srv.Client()}).Download(context.Background(), srv.URL, dest, DownloadOpt{
+		IdleTimeout:  5 * time.Second,
+		MaxRetries:   2,
+		RetryBackoff: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("服务端不支持 Range 时应回退重下并成功: %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("回退重下后内容不一致: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+}
+
+func TestDownloadRetriesOnIdleTimeoutThenSucceeds(t *testing.T) {
+	payload := []byte("complete-body-after-stall")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+			_, _ = w.Write(payload[:5])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(time.Second)
+			return
+		}
+		start := 0
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			s := strings.TrimSuffix(strings.TrimPrefix(rng, "bytes="), "-")
+			start, _ = strconv.Atoi(s)
+		}
+		if start > 0 {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(payload)-1, len(payload)))
+			w.Header().Set("Content-Length", fmt.Sprint(len(payload)-start))
+			w.WriteHeader(http.StatusPartialContent)
+		} else {
+			w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+		}
+		_, _ = w.Write(payload[start:])
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "idle-retry.part")
+	err := (&Client{HTTP: srv.Client()}).Download(context.Background(), srv.URL, dest, DownloadOpt{
+		IdleTimeout:  150 * time.Millisecond,
+		MaxRetries:   2,
+		RetryBackoff: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("空闲超时后重试应成功: %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("结果不符: got %q, want %q", got, payload)
 	}
 }

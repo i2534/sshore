@@ -136,10 +136,14 @@ func Drives(mask uint32, ready func(string) bool) []Preset {
 	return out
 }
 
-// Remote 返回远程面板的固定预设：主目录（sentinel，选中后由前端解析）与根目录。
+// Remote 返回远程面板的固定预设：与本地面板对齐，包含主目录（sentinel，选中后由前端解析）、
+// 桌面/下载/文档（~/...，由前端展开为远端 home 下对应目录）与根目录。
 func Remote() []Preset {
 	return []Preset{
 		{Name: "主目录", Path: RemoteHomeToken},
+		{Name: "桌面", Path: RemoteHomeToken + "/Desktop"},
+		{Name: "下载", Path: RemoteHomeToken + "/Downloads"},
+		{Name: "文档", Path: RemoteHomeToken + "/Documents"},
 		{Name: "根目录", Path: "/"},
 	}
 }

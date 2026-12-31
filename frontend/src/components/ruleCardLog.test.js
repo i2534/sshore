@@ -8,9 +8,9 @@ import { ref, computed } from 'vue'
 import { runSetup } from '../views/sfcHarness'
 import { useLogStore } from '../stores/logs'
 import { modeLabel } from '../utils/forward'
-import { StartTunnel, StopTunnel } from '../../wailsjs/go/main/App'
+import { StartTunnel, StopTunnel } from '../../wailsjs/go/app/App'
 
-vi.mock('../../wailsjs/go/main/App', () => ({
+vi.mock('../../wailsjs/go/app/App', () => ({
   StartTunnel: vi.fn(async () => {}),
   StopTunnel: vi.fn(async () => {}),
 }))

@@ -1,6 +1,6 @@
 <script setup>
 import { ref, watch, nextTick } from 'vue'
-import { GetAppInfo } from '../../wailsjs/go/main/App'
+import { GetAppInfo } from '../../wailsjs/go/app/App'
 import { useSettingsStore, THEMES, FONT_SCALES, LATIN_FONTS, CJK_FONTS } from '../stores/settings'
 import UpdateSection from './UpdateSection.vue'
 
@@ -81,14 +81,16 @@ watch(
 
         <section class="group">
           <h3>启动</h3>
-          <label class="check">
-            <input type="checkbox" v-model="store.autoStartOnLaunch" />
-            <span>启动后自动连接转发通道</span>
-          </label>
-          <label class="check">
-            <input type="checkbox" v-model="store.autoReconnectDefault" />
-            <span>新建同步规则默认断线自动重连</span>
-          </label>
+          <div class="checks">
+            <label class="check">
+              <input type="checkbox" v-model="store.autoStartOnLaunch" />
+              <span>启动后自动连接转发通道</span>
+            </label>
+            <label class="check">
+              <input type="checkbox" v-model="store.autoReconnectDefault" />
+              <span>新建同步规则默认断线自动重连</span>
+            </label>
+          </div>
         </section>
 
         <section class="group">
@@ -135,41 +137,40 @@ watch(
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: 8px;
-  width: 460px;
+  width: 520px;
+  max-width: 92vw;
   max-height: 88vh;
   text-align: left;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
 }
 /* 头/脚固定、只有主体滚动：设置项多（含更新区）时「完成」不必滚到底才能点到。 */
 .dhead { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px 10px; border-bottom: 1px solid var(--border); flex: 0 0 auto; }
 .dtitle { font-weight: 600; color: var(--text); }
 .dclose { background: none; border: none; color: var(--text-dim); font-size: var(--fs-20); line-height: 1; cursor: pointer; padding: 2px 8px; border-radius: 4px; height: auto; }
 .dclose:hover { background: var(--surface-hover); color: var(--text); }
-.dbody { flex: 1 1 auto; overflow-y: auto; padding: 14px 20px; }
-.dbtns { display: flex; justify-content: flex-end; padding: 10px 20px 14px; border-top: 1px solid var(--border); flex: 0 0 auto; }
-.group { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.dbody { flex: 1 1 auto; overflow-y: auto; padding: 16px 20px; }
+.dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 20px 14px; border-top: 1px solid var(--border); flex: 0 0 auto; }
+.group { margin-bottom: 14px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
 .group:last-of-type { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
-.group h3 { margin: 0 0 10px; font-size: var(--fs-13); color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.4px; }
+.group h3 { margin: 0 0 10px; font-size: var(--fs-12); font-weight: 600; color: var(--text-faint); letter-spacing: 0.3px; }
 .opts { display: flex; flex-wrap: wrap; gap: 14px; }
-.radio, .check { display: inline-flex; align-items: center; gap: 6px; color: var(--text); cursor: pointer; font-size: var(--fs-14); }
+.checks { display: flex; flex-direction: column; gap: 8px; }
+.radio, .check { display: inline-flex; align-items: center; gap: 6px; color: var(--text); cursor: pointer; font-size: var(--fs-13); }
 .radio input, .check input { width: auto; height: auto; margin: 0; padding: 0; background: none; border: none; cursor: pointer; }
 /* 统一的「固定标签列 + 自适应控件」行：英文字体/中文字体/SFTP 传输后端与更新区共用同一
    左边界。旧实现用 min-width: 60px，长标签（SFTP 传输后端）会把控件推右，列就错开了。 */
 .field { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .field:last-child { margin-bottom: 0; }
-.field label { flex: 0 0 84px; color: var(--text-dim); font-size: var(--fs-13); }
-.field select, .field input { flex: 1 1 auto; min-width: 0; }
-.meta { color: var(--text-dim); font-size: var(--fs-13); margin: 0 0 8px; }
+.field label { flex: 0 0 108px; color: var(--text-dim); font-size: var(--fs-13); white-space: nowrap; }
+.field select, .field input { flex: 1 1 auto; min-width: 0; background-color: var(--surface); }
+.meta { color: var(--text-dim); font-size: var(--fs-13); margin: 0 0 6px; }
 .meta a { color: var(--accent); text-decoration: none; word-break: break-all; }
 .meta a:hover { text-decoration: underline; }
 .docs { margin: 0; }
 .docs a { color: var(--accent); text-decoration: none; font-size: var(--fs-13); }
 .docs a:hover { text-decoration: underline; }
-.err { color: var(--danger); font-size: var(--fs-13); margin: 8px 0 0; }
-.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.primary:hover { background: var(--accent-hover); }
-.primary:disabled { opacity: 0.6; cursor: default; }
+.err { color: var(--danger); font-size: var(--fs-12); margin: 8px 0 0; }
 </style>

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
-vi.mock('../../wailsjs/go/main/App', () => ({
+vi.mock('../../wailsjs/go/app/App', () => ({
   ListLocations: vi.fn(async () => ({
     bookmarks: [{ name: '日志', scope: 'remote', host: 'prod', path: '/var/log' }],
     localRecents: [{ path: '/home/u/a', ts: '2' }],
@@ -31,7 +31,7 @@ vi.mock('../../wailsjs/go/main/App', () => ({
 
 import {
   AddBookmark, AddLocalRecent, AddRemoteRecent, ListPresets, GetSftpUI, SaveSftpUI,
-} from '../../wailsjs/go/main/App'
+} from '../../wailsjs/go/app/App'
 import { useLocationsStore } from './locations'
 import { useSftpUIStore } from './sftpui'
 

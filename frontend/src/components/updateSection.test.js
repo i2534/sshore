@@ -14,7 +14,7 @@ import { useSettingsStore } from "../stores/settings";
 
 // 把 Wails 绑定挡在测试之外：A 的用例会真实执行 settings.save()，用 SetSettings 计数断言。
 const backend = vi.hoisted(() => ({ saved: [], settings: {} }));
-vi.mock("../../wailsjs/go/main/App", () => ({
+vi.mock("../../wailsjs/go/app/App", () => ({
   GetSettings: async () => backend.settings,
   SetSettings: async (payload) => { backend.saved.push(payload) },
   SyncWindowBackground: async () => {},
@@ -247,9 +247,9 @@ describe("设置页排版回归", () => {
     expect(src).toContain('class="dbody"');
   });
 
-  it("设置行用固定标签列（84px）：长标签不再把控件推右、两列错开", () => {
-    expect(source("./SettingsDialog.vue")).toMatch(/\.field label\s*\{[^}]*flex:\s*0 0 84px/s);
-    expect(source("./UpdateSection.vue")).toMatch(/\.field > label\[for\]\s*\{[^}]*flex:\s*0 0 84px/s);
+  it("设置行用固定标签列（108px）：长标签不再折行或把控件推右、两列错开", () => {
+    expect(source("./SettingsDialog.vue")).toMatch(/\.field label\s*\{[^}]*flex:\s*0 0 108px/s);
+    expect(source("./UpdateSection.vue")).toMatch(/\.field > label\[for\]\s*\{[^}]*flex:\s*0 0 108px/s);
   });
 });
 

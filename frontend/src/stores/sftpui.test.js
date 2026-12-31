@@ -1,12 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
-vi.mock('../../wailsjs/go/main/App', () => ({
+vi.mock('../../wailsjs/go/app/App', () => ({
   GetSftpUI: vi.fn(),
   SaveSftpUI: vi.fn(),
 }))
 
-import { GetSftpUI, SaveSftpUI } from '../../wailsjs/go/main/App'
+import { GetSftpUI, SaveSftpUI } from '../../wailsjs/go/app/App'
 import { useSftpUIStore } from './sftpui'
 
 // config.SftpUIState 的六个 json tag，逐字（Go 侧 encoding/json 精确匹配：

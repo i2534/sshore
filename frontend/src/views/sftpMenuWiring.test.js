@@ -15,7 +15,7 @@ const doActionBody = () => src.match(/async function doAction\(name\)\s*\{([\s\S
 
 describe('SftpView 刷新入口 / 菜单矩阵 / 置灰判据', () => {
   it('工具栏刷新：调 refreshAll，且该 button 标签内无 disabled（审核 FF4）', () => {
-    const m = src.match(/<button[^>]*refreshAll[^>]*>[^<]*<\/button>/)
+    const m = src.match(/<button[^>]*refreshAll[^>]*>[\s\S]*?<\/button>/)
     expect(m).not.toBe(null) // 找不到按钮就直接失败，别靠后面的断言碰运气
     const btn = m[0]
     expect(btn).not.toContain(':disabled')

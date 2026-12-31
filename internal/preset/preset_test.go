@@ -197,7 +197,13 @@ func TestDefaultsSeedsExistentDirsOnly(t *testing.T) {
 }
 
 func TestRemote(t *testing.T) {
-	eq(t, names(Remote()), []string{"主目录=" + RemoteHomeToken, "根目录=/"})
+	eq(t, names(Remote()), []string{
+		"主目录=" + RemoteHomeToken,
+		"桌面=" + RemoteHomeToken + "/Desktop",
+		"下载=" + RemoteHomeToken + "/Downloads",
+		"文档=" + RemoteHomeToken + "/Documents",
+		"根目录=/",
+	})
 	if RemoteHomeToken != "~" {
 		t.Fatalf("sentinel 必须字面量是 ~（前端 REMOTE_HOME 与它配对）：%q", RemoteHomeToken)
 	}

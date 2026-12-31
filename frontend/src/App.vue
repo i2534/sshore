@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { EventsOn, OnFileDrop, OnFileDropOff } from '../wailsjs/runtime/runtime'
 import { dispatchSystemDrop } from './utils/systemDrop'
-import { GetAppInfo, GetConfigStatus } from '../wailsjs/go/main/App'
+import { GetAppInfo, GetConfigStatus } from '../wailsjs/go/app/App'
 import { useLogStore } from './stores/logs'
 import { useSettingsStore } from './stores/settings'
 import { useUpdateStore } from './stores/update'
@@ -12,9 +12,11 @@ import SftpView from './views/SftpView.vue'
 import SyncView from './views/SyncView.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import ConfigStatusBanner from './components/ConfigStatusBanner.vue'
+import AppIcon from './components/AppIcon.vue'
 
 const active = ref('forward')
 const settingsVisible = ref(false)
+const appVersion = ref('')
 const logStore = useLogStore()
 const settingsStore = useSettingsStore()
 const updateStore = useUpdateStore()
@@ -64,6 +66,7 @@ onMounted(() => {
   GetAppInfo()
     .then((info) => {
       if (!info || !info.name) return
+      appVersion.value = info.version || ''
       document.title = info.version ? `${info.name} ${info.version}` : info.name
     })
     .catch(() => {})
@@ -95,11 +98,23 @@ onUnmounted(() => {
 <template>
   <div class="app">
     <nav class="sidebar">
-      <button :class="{ active: active === 'forward' }" @click="active = 'forward'">端口转发</button>
-      <button :class="{ active: active === 'sync' }" @click="active = 'sync'">文件同步</button>
-      <button :class="{ active: active === 'sftp' }" @click="active = 'sftp'">SFTP</button>
+      <div class="brand">
+        <span class="brand-name">SSHore</span>
+        <span v-if="appVersion" class="brand-ver">{{ appVersion }}</span>
+      </div>
+      <div class="nav-group">
+        <button :class="{ active: active === 'forward' }" @click="active = 'forward'">
+          <AppIcon name="forward" :size="15" /><span>端口转发</span>
+        </button>
+        <button :class="{ active: active === 'sync' }" @click="active = 'sync'">
+          <AppIcon name="sync" :size="15" /><span>文件同步</span>
+        </button>
+        <button :class="{ active: active === 'sftp' }" @click="active = 'sftp'">
+          <AppIcon name="sftp" :size="15" /><span>SFTP</span>
+        </button>
+      </div>
       <button class="settings" :title="versionLabel" @click="openSettings">
-        ⚙ 设置
+        <AppIcon name="settings" :size="15" /><span>设置</span>
         <span v-if="updateStore.badgeVisible" class="badge" :aria-label="badgeText" :title="badgeText" />
       </button>
     </nav>
@@ -118,12 +133,16 @@ onUnmounted(() => {
 
 <style>
 .app { display: flex; height: 100vh; }
-.sidebar { width: 140px; border-right: 1px solid var(--border); padding-top: 8px; flex-shrink: 0; display: flex; flex-direction: column; }
-.sidebar button { display: block; width: 100%; height: auto; text-align: left; padding: 12px 16px; border: none; background: none; cursor: pointer; color: var(--text-dim); }
-.sidebar button:hover { background: var(--surface); color: var(--text); }
-.sidebar button.active { background: var(--surface-hover); color: var(--text); border-left: 3px solid var(--accent); }
-.sidebar button.settings { position: relative; margin-top: auto; border-top: 1px solid var(--border); }
-.sidebar .badge { position: absolute; top: 10px; right: 14px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.sidebar { width: 156px; border-right: 1px solid var(--border); background: var(--bg-elev); padding: 10px 0 8px; flex-shrink: 0; display: flex; flex-direction: column; }
+.brand { display: flex; align-items: center; gap: 6px; padding: 4px 14px 14px; }
+.brand-name { font-weight: 700; font-size: var(--fs-14); color: var(--text); letter-spacing: 0.2px; }
+.brand-ver { font-size: var(--fs-11); color: var(--text-faint); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 0 6px; line-height: 1.5; }
+.nav-group { display: flex; flex-direction: column; gap: 2px; padding: 0 8px; }
+.sidebar button { display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; height: auto; text-align: left; padding: 9px 12px; border: none; border-radius: 6px; background: none; cursor: pointer; color: var(--text-dim); font-size: var(--fs-13); }
+.sidebar button:hover:not(:disabled) { background: var(--surface); color: var(--text); }
+.sidebar button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.sidebar button.settings { position: relative; margin: auto 8px 0; width: auto; border-top: 1px solid var(--border); border-radius: 6px; padding-top: 10px; }
+.sidebar .badge { position: absolute; top: 9px; right: 10px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg-elev); }
 .workspace { flex: 1; padding: 12px; overflow: auto; text-align: left; }
 .fatal { background: var(--danger); color: var(--on-danger); padding: 8px 12px; border-radius: 6px; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .fatal-close { background: transparent; border: none; color: var(--on-danger); font-size: var(--fs-16); cursor: pointer; line-height: 1; padding: 0 4px; height: auto; }

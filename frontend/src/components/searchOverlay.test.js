@@ -8,7 +8,7 @@ import SearchOverlay from './SearchOverlay.vue'
 import { EMPTY_PATTERN_HINT } from '../utils/searchbox'
 
 vi.mock('../../wailsjs/runtime/runtime', () => ({ EventsOn: () => () => {} }))
-vi.mock('../../wailsjs/go/main/App', () => ({
+vi.mock('../../wailsjs/go/app/App', () => ({
   SftpSearch: async () => ({}), LocalSearch: async () => ({}), SearchCancel: () => {},
 }))
 

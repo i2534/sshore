@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { GetSftpUI, SaveSftpUI } from '../../wailsjs/go/main/App'
+import { GetSftpUI, SaveSftpUI } from '../../wailsjs/go/app/App'
 
 // 排序键白名单与后端 config.SftpUIState.Normalize 逐字一致（name|size|modTime）。
 // 前端兜底的理由不是"后端会写坏值"，而是绑定返回畸形 / 组件误传时**绝不把坏值写回盘**：

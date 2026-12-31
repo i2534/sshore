@@ -5,10 +5,12 @@ import { isImeCommit } from '../utils/pathbar'
 import { selectionLabel, filterClearVisible, EMPTY_FILTER_HINT } from '../utils/panefooter'
 import { nextSort } from '../utils/sort'
 import { fmtSize as formatSize } from '../utils/format'
+import AppIcon from './AppIcon.vue'
 
 const props = defineProps({
   title: String,
   path: String,
+  emptyHint: { type: String, default: '' },
   items: { type: Array, default: () => [] },
   selKeys: { type: Array, default: () => [] },
   anchor: { type: String, default: null },
@@ -231,7 +233,9 @@ function fmtSize(bytes) {
         @keydown.enter="commitPath" @keyup.esc="resetPath" @blur="resetPath(); focus = false"
         @focus="focus = true; emit('focus')" />
       <div class="pos-wrap">
-        <button class="pos" data-role="position" :class="{ on: posOpen }" title="位置" @click="togglePos">📍 位置 ▾</button>
+        <button class="pos" data-role="position" :class="{ on: posOpen }" title="位置" @click="togglePos">
+          <AppIcon name="pin" :size="12" /><span>位置</span><AppIcon name="chevron-down" :size="11" />
+        </button>
         <div v-if="posOpen" class="posmenu" tabindex="-1" @click.stop
           :style="{ left: posAnchor.left + 'px', top: posAnchor.top + 'px', width: POS_MENU_WIDTH + 'px' }">
           <input class="posfilter" v-model="posFilter" placeholder="筛选位置…" />
@@ -245,8 +249,12 @@ function fmtSize(bytes) {
           <div v-if="!groups.length" class="posempty">没有匹配的位置</div>
         </div>
       </div>
-      <button class="star" :class="{ on: bookmarked }" :title="bookmarked ? '取消收藏' : '收藏当前目录'" @click="emit('toggle-bookmark')">☆</button>
-      <button class="find" title="递归深搜" @click="emit('search')">🔍</button>
+      <button class="star icon-btn" :class="{ on: bookmarked }" :title="bookmarked ? '取消收藏' : '收藏当前目录'" @click="emit('toggle-bookmark')">
+        <AppIcon :name="bookmarked ? 'star-filled' : 'star'" :size="13" />
+      </button>
+      <button class="find icon-btn" title="递归深搜" @click="emit('search')">
+        <AppIcon name="search" :size="13" />
+      </button>
     </div>
     <div class="list-holder">
       <!-- ② 列头行：只放三个列头；grid 轨道与 .list li 完全相同（宽度只来自 --col-size/--col-time） -->
@@ -258,7 +266,7 @@ function fmtSize(bytes) {
       <ul class="list" :class="{ busy: loading }" @click.self="onListBlankClick">
         <li class="up" data-role="up" :class="{ sel: upActive }" @click="onUpClick" @dblclick="openUp"
           @contextmenu.prevent="emit('context', { item: null, event: $event })">
-          <span class="cell-name">📁 ..</span><span class="cell-size">—</span><span class="cell-time">—</span>
+          <span class="cell-name"><AppIcon name="folder" :size="14" class="ic-folder" /><span>..</span></span><span class="cell-size">—</span><span class="cell-time">—</span>
         </li>
         <li
           v-for="(it, i) in shown"
@@ -273,13 +281,14 @@ function fmtSize(bytes) {
           @drop.prevent="emit('dropon', { item: it, event: $event })"
         >
           <span class="cell-name">
-            <template v-if="hit(it.name)">{{ it.isDir ? '📁' : '📄' }} <span>{{ hit(it.name).pre }}</span><mark>{{ hit(it.name).mid }}</mark><span>{{ hit(it.name).post }}</span></template>
-            <template v-else>{{ it.isDir ? '📁' : '📄' }} {{ it.name }}</template>
+            <template v-if="hit(it.name)"><AppIcon :name="it.isDir ? 'folder' : 'file'" :size="14" :class="it.isDir ? 'ic-folder' : 'ic-file'" /><span class="fname"><span>{{ hit(it.name).pre }}</span><mark>{{ hit(it.name).mid }}</mark><span>{{ hit(it.name).post }}</span></span></template>
+            <template v-else><AppIcon :name="it.isDir ? 'folder' : 'file'" :size="14" :class="it.isDir ? 'ic-folder' : 'ic-file'" /><span class="fname">{{ it.name }}</span></template>
           </span>
           <span class="cell-size">{{ fmtSize(it.size) }}</span>
           <span class="cell-time">{{ it.modTime || '—' }}</span>
         </li>
       </ul>
+      <div v-if="!loading && !shown.length && emptyHint" class="empty-hint">{{ emptyHint }}</div>
       <div v-if="loading" class="loading">加载中…</div>
     </div>
     <!-- ③ 底部过滤栏：过滤 + 计数/已选（批量菜单只在有选中时出现） -->
@@ -324,6 +333,7 @@ function fmtSize(bytes) {
 .positem:hover { background: var(--surface-hover); }
 .posempty { padding: 6px 8px; font-size: var(--fs-12); color: var(--text-faint); }
 .star.on { color: var(--seed); }
+.icon-btn { padding: 0 7px; }
 .batch { position: relative; }
 .batch .chip { font-size: var(--fs-11); height: auto; }
 .bmenu { position: absolute; right: 0; top: 100%; z-index: 20; background: var(--bg-elev); border: 1px solid var(--border); border-radius: 4px; padding: 3px 0; min-width: 160px; }
@@ -338,19 +348,24 @@ function fmtSize(bytes) {
 .list { list-style: none; margin: 0; padding: 0; flex: none; }
 .list.busy { opacity: 0.4; pointer-events: none; }
 .loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-faint); font-size: var(--fs-12); pointer-events: none; }
-.list li { display: grid; grid-template-columns: minmax(0,1fr) var(--col-size) var(--col-time); column-gap: 6px; align-items: center; padding: 4px 8px; cursor: pointer; font-family: monospace; font-size: var(--fs-13); color: var(--text); white-space: nowrap; }
+.empty-hint { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px 16px; color: var(--text-faint); font-size: var(--fs-13); text-align: center; pointer-events: none; }
+.list li { display: grid; grid-template-columns: minmax(0,1fr) var(--col-size) var(--col-time); column-gap: 6px; align-items: center; padding: 4px 8px; cursor: pointer; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--fs-12); color: var(--text); white-space: nowrap; }
+.list li:nth-child(even) { background: rgba(255, 255, 255, 0.015); }
 .list li:hover { background: var(--surface-hover); }
-.list li.sel { background: var(--surface-hover); color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.list li.sel { background: var(--accent-soft); color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
 .list li.anchor { outline: 1px dashed var(--seed); outline-offset: -1px; }
 .list li.up { color: var(--text-dim); border-bottom: 1px solid var(--border); }
-.list li.up.sel { background: var(--surface-hover); color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); border-bottom-color: var(--accent); }
-mark { background: var(--accent); color: var(--on-accent); }
+.list li.up.sel { background: var(--accent-soft); color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); border-bottom-color: var(--accent); }
+mark { background: var(--accent); color: var(--on-accent); border-radius: 2px; padding: 0 1px; }
 .sortable { cursor: pointer; user-select: none; }
 .sortable:hover { color: var(--text-dim); }
 .sortable.active { color: var(--accent); }
-.cell-name { overflow: hidden; text-overflow: ellipsis; }
-.cell-size { text-align: right; color: var(--text-dim); }
-.cell-time { text-align: right; color: var(--text-faint); }
+.cell-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ic-folder { color: var(--folder-color); }
+.ic-file { color: var(--text-faint); }
+.cell-size { text-align: right; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.cell-time { text-align: right; color: var(--text-faint); font-variant-numeric: tabular-nums; }
 /* 底部过滤栏 */
 .fbar { display: flex; align-items: center; gap: 6px; padding: 3px 8px; border-top: 1px solid var(--border); background: var(--bg-elev); flex: none; }
 .fwrap { position: relative; flex: 1; min-width: 90px; display: flex; }

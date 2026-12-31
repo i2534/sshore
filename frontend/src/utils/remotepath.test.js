@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { resolveRemoteTarget } from './remotepath'
+import { resolveRemoteTarget, expandRemoteTilde } from './remotepath'
 
 // 规格 §6.4 / §6.5（B5、FF8）：connect() 与 syncConnection() 的未连接分支共用这一个落点决策，
 // 优先级 1 pendingPath（非空） > 2 pendingHome > 3 记忆路径 > 4 home（SftpHome 兜底）。
@@ -78,5 +78,25 @@ describe('remotepath · resolveRemoteTarget', () => {
     const input = { pendingPath: '', pendingHome: false, remembered: '/r', home: '/h' }
     resolveRemoteTarget(input)
     expect(input).toEqual({ pendingPath: '', pendingHome: false, remembered: '/r', home: '/h' })
+  })
+
+  it('pendingPath 为 ~/... 时按远端 home 展开', () => {
+    expect(resolveRemoteTarget({ pendingPath: '~/Downloads', home: '/home/pi' })).toEqual({
+      path: '/home/pi/Downloads',
+      fromMemory: false,
+    })
+    expect(resolveRemoteTarget({ pendingPath: '~', home: '/home/pi' })).toEqual({
+      path: '/home/pi',
+      fromMemory: false,
+    })
+  })
+})
+
+describe('remotepath · expandRemoteTilde', () => {
+  it('展开 ~ 和 ~/...，绝对路径原样保留', () => {
+    expect(expandRemoteTilde('~', '/home/lan')).toBe('/home/lan')
+    expect(expandRemoteTilde('~/Desktop', '/home/lan')).toBe('/home/lan/Desktop')
+    expect(expandRemoteTilde('~/Downloads', '')).toBe('/Downloads')
+    expect(expandRemoteTilde('/var/log', '/home/lan')).toBe('/var/log')
   })
 })

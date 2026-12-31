@@ -18,7 +18,7 @@ const backend = vi.hoisted(() => ({
   saved: [],
   onSave: null,
 }))
-vi.mock('../../wailsjs/go/main/App', () => ({
+vi.mock('../../wailsjs/go/app/App', () => ({
   GetSettings: async () => backend.settings,
   SetSettings: async (payload) => { if (backend.onSave) await backend.onSave(payload); backend.saved.push(payload) },
   SyncWindowBackground: async () => {},

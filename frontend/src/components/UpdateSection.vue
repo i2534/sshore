@@ -162,35 +162,37 @@ async function confirmApply() {
 <template>
   <section class="group update">
     <h3>更新</h3>
-    <p class="meta">{{ label }}</p>
-    <p class="status">{{ message }}</p>
+    <div class="update-card">
+      <p class="meta">{{ label }}</p>
+      <p class="status">{{ message }}</p>
 
-    <p v-if="errorText" class="warn">错误：{{ errorText }}</p>
-    <p v-if="update.info.pending_log" class="warn">上次升级未完成，日志：{{ logExcerpt }}</p>
-    <p v-if="update.info.hint === 'manual-upgrade'" class="warn">
-      安装目录不可写，请按手动步骤升级（可打开发布页手动下载）。
-    </p>
+      <p v-if="errorText" class="warn">错误：{{ errorText }}</p>
+      <p v-if="update.info.pending_log" class="warn">上次升级未完成，日志：{{ logExcerpt }}</p>
+      <p v-if="update.info.hint === 'manual-upgrade'" class="warn">
+        安装目录不可写，请按手动步骤升级（可打开发布页手动下载）。
+      </p>
 
-    <div v-if="update.info.state === 'downloading'" class="bar" :class="{ indet: percent === null }">
-      <div class="fill" :style="percent === null ? {} : { width: percent + '%' }" />
-      <span class="pct">{{ progressLabel }}</span>
-    </div>
+      <div v-if="update.info.state === 'downloading'" class="bar" :class="{ indet: percent === null }">
+        <div class="fill" :style="percent === null ? {} : { width: percent + '%' }" />
+        <span class="pct">{{ progressLabel }}</span>
+      </div>
 
-    <details v-if="notesExcerpt || publishedAt">
-      <summary>更新说明</summary>
-      <p v-if="publishedAt" class="meta">发布于 {{ publishedAt }}</p>
-      <pre v-if="notesExcerpt">{{ notesExcerpt }}</pre>
-    </details>
+      <details v-if="notesExcerpt || publishedAt">
+        <summary>更新说明</summary>
+        <p v-if="publishedAt" class="meta">发布于 {{ publishedAt }}</p>
+        <pre v-if="notesExcerpt">{{ notesExcerpt }}</pre>
+      </details>
 
-    <div class="btns">
-      <button v-if="acts.check" :disabled="update.info.state === 'checking'" @click="run(() => update.check())">立即检查更新</button>
-      <button v-if="acts.download" class="primary" @click="run(() => update.download())">下载更新</button>
-      <button v-if="acts.cancel" @click="run(() => update.cancel())">取消下载</button>
-      <button v-if="acts.apply" class="primary" @click="applyNow()">重启并升级</button>
-      <button v-if="acts.discard" @click="run(() => update.discard())">删除已下载的更新</button>
-      <button v-if="acts.skip" @click="skip()">跳过此版本</button>
-      <button v-if="acts.clearSkip" @click="clearSkip()">取消跳过</button>
-      <button v-if="showOpenPage" @click="run(() => update.openPage())">打开发布页</button>
+      <div class="btns">
+        <button v-if="acts.check" :disabled="update.info.state === 'checking'" @click="run(() => update.check())">立即检查更新</button>
+        <button v-if="acts.download" class="primary" @click="run(() => update.download())">下载更新</button>
+        <button v-if="acts.cancel" @click="run(() => update.cancel())">取消下载</button>
+        <button v-if="acts.apply" class="primary" @click="applyNow()">重启并升级</button>
+        <button v-if="acts.discard" @click="run(() => update.discard())">删除已下载的更新</button>
+        <button v-if="acts.skip" @click="skip()">跳过此版本</button>
+        <button v-if="acts.clearSkip" @click="clearSkip()">取消跳过</button>
+        <button v-if="showOpenPage" @click="run(() => update.openPage())">打开发布页</button>
+      </div>
     </div>
 
     <div class="field">
@@ -236,8 +238,10 @@ async function confirmApply() {
 /* 「更新」是子组件，父组件 SettingsDialog 的 scoped `.group h3` 不会命中它内部的 h3
    （只有子组件根元素带父作用域 id），必须自己写一份 —— 否则本标题会退回浏览器默认 h3
    （更大、非大写、颜色不同），与其它分组标题不一致。 */
-.update h3 { margin: 0 0 10px; font-size: var(--fs-13); color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.4px; }
-.update .status { color: var(--text); font-size: var(--fs-14); margin: 0 0 6px; }
+.update h3 { margin: 0 0 10px; font-size: var(--fs-12); font-weight: 600; color: var(--text-faint); letter-spacing: 0.3px; }
+.update-card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; }
+.update .meta { color: var(--text-dim); font-size: var(--fs-12); margin: 0 0 4px; }
+.update .status { color: var(--text); font-size: var(--fs-13); font-weight: 600; margin: 0 0 8px; }
 .update .warn { color: var(--warning); font-size: var(--fs-12); margin: 0 0 8px; word-break: break-all; max-height: 160px; overflow: auto; }
 .update .bar { position: relative; height: 18px; background: var(--surface-hover); border-radius: 4px; overflow: hidden; margin: 0 0 8px; }
 .update .bar .fill { height: 100%; background: var(--accent); transition: width 200ms linear; }
@@ -245,17 +249,17 @@ async function confirmApply() {
 @keyframes update-indet { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
 .update .bar .pct { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: var(--fs-12); color: var(--text); }
 .update details { margin: 0 0 8px; }
-.update details summary { cursor: pointer; color: var(--text-dim); font-size: var(--fs-13); }
-.update details .meta { color: var(--text-dim); font-size: var(--fs-12); margin: 8px 0 6px; }
-.update details pre { white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; font-size: var(--fs-12); }
-.update .btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
-/* 与 SettingsDialog 的 .field 同一套列宽：标签列固定 84px，所有控件左边界对齐。
-   选择器用 label[for] 限定，否则「自动检查更新」那个复选框 label 也会被撑到 84px 而换行。 */
+.update details summary { cursor: pointer; color: var(--text-dim); font-size: var(--fs-12); }
+.update details .meta { color: var(--text-dim); font-size: var(--fs-12); margin: 6px 0 4px; }
+.update details pre { white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow: auto; font-size: var(--fs-12); background: var(--bg-elev); border: 1px solid var(--border); border-radius: 5px; padding: 8px 10px; color: var(--text-dim); margin: 4px 0 0; }
+.update .btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
+/* 与 SettingsDialog 的 .field 同一套列宽：标签列固定 108px，所有控件左边界对齐。
+   选择器用 label[for] 限定，否则「自动检查更新」那个复选框 label 也会被撑到 108px 而换行。 */
 .update .field { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .update .field:last-child { margin-bottom: 0; }
-.update .field > label[for] { flex: 0 0 84px; color: var(--text-dim); font-size: var(--fs-13); }
-.update .field select, .update .field input[type="text"], .update .field input:not([type]) { flex: 1 1 auto; min-width: 0; }
+.update .field > label[for] { flex: 0 0 108px; color: var(--text-dim); font-size: var(--fs-13); white-space: nowrap; }
+.update .field select, .update .field input[type="text"], .update .field input:not([type]) { flex: 1 1 auto; min-width: 0; background-color: var(--surface); }
 /* 子组件里没有父作用域的 .check 规则，这里补一份，让复选框行与其它设置行同字号 */
-.update .field .check { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: var(--fs-14); cursor: pointer; }
+.update .field .check { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: var(--fs-13); cursor: pointer; }
 .update .link { background: none; border: none; color: var(--accent); cursor: pointer; font-size: var(--fs-13); padding: 0; height: auto; }
 </style>

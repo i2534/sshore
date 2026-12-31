@@ -50,9 +50,10 @@ describe('M20/L1 FilePane', () => {
     expect(pane.match(/function onPaneMouseDown\(e\)\s*\{([\s\S]*?)\n\}/)[1]).toContain('menuOpen.value = false')
   })
   it('过滤高亮分支保留图标前缀', () => {
-    expect(pane).toContain("it.isDir ? '📁' : '📄'")
+    expect(pane).toContain(":name=\"it.isDir ? 'folder' : 'file'\"")
     const hitBranch = pane.slice(pane.indexOf('v-if="hit(it.name)"'))
-    expect(hitBranch.slice(0, 200)).toContain('📁')
+    expect(hitBranch.slice(0, 200)).toContain('<AppIcon')
+    expect(hitBranch.slice(0, 200)).toContain("'folder'")
   })
 })
 

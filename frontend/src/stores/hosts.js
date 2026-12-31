@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ListHosts } from '../../wailsjs/go/main/App'
+import { ListHosts } from '../../wailsjs/go/app/App'
 
 export const useHostsStore = defineStore('hosts', {
   state: () => ({

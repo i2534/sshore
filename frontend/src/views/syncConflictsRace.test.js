@@ -15,9 +15,9 @@ import {
   statsOf, ruleLabel, canMirrorDelete, mirrorDeleteHint, shouldRefresh,
   dialogErrorText, shouldSubscribe,
 } from '../utils/sync'
-import * as App from '../../wailsjs/go/main/App'
+import * as App from '../../wailsjs/go/app/App'
 
-vi.mock('../../wailsjs/go/main/App', () => ({
+vi.mock('../../wailsjs/go/app/App', () => ({
   ListSyncRules: vi.fn(async () => []),
   CreateSyncRule: vi.fn(async () => {}),
   UpdateSyncRule: vi.fn(async () => {}),

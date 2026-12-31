@@ -1,3 +1,214 @@
+export namespace app {
+	
+	export class AppInfo {
+	    name: string;
+	    version: string;
+	    repo: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new AppInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.version = source["version"];
+	        this.repo = source["repo"];
+	    }
+	}
+	export class ConfigStatus {
+	    read_only: boolean;
+	    error: string;
+	    config_path: string;
+	    backup_path: string;
+	    backup_ok: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new ConfigStatus(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.read_only = source["read_only"];
+	        this.error = source["error"];
+	        this.config_path = source["config_path"];
+	        this.backup_path = source["backup_path"];
+	        this.backup_ok = source["backup_ok"];
+	    }
+	}
+	export class LocalSearchOutcome {
+	    hits: localfs.Hit[];
+	    scanned: number;
+	    unreadable: number;
+	    truncated: boolean;
+	    cancelled: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new LocalSearchOutcome(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hits = this.convertValues(source["hits"], localfs.Hit);
+	        this.scanned = source["scanned"];
+	        this.unreadable = source["unreadable"];
+	        this.truncated = source["truncated"];
+	        this.cancelled = source["cancelled"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class LocalSearchRequest {
+	    id: string;
+	    root: string;
+	    pattern: string;
+	    maxDepth: number;
+	    limit: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new LocalSearchRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.root = source["root"];
+	        this.pattern = source["pattern"];
+	        this.maxDepth = source["maxDepth"];
+	        this.limit = source["limit"];
+	    }
+	}
+	export class Locations {
+	    bookmarks: config.Bookmark[];
+	    localRecents: config.RecentLocal[];
+	    remoteRecents: config.RecentRemote[];
+	
+	    static createFrom(source: any = {}) {
+	        return new Locations(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.bookmarks = this.convertValues(source["bookmarks"], config.Bookmark);
+	        this.localRecents = this.convertValues(source["localRecents"], config.RecentLocal);
+	        this.remoteRecents = this.convertValues(source["remoteRecents"], config.RecentRemote);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class PathInfo {
+	    path: string;
+	    name: string;
+	    isDir: boolean;
+	    size: number;
+	    err?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new PathInfo(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.path = source["path"];
+	        this.name = source["name"];
+	        this.isDir = source["isDir"];
+	        this.size = source["size"];
+	        this.err = source["err"];
+	    }
+	}
+	export class Presets {
+	    local: preset.Preset[];
+	    localDisks: preset.Preset[];
+	    remote: preset.Preset[];
+	    err?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Presets(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.local = this.convertValues(source["local"], preset.Preset);
+	        this.localDisks = this.convertValues(source["localDisks"], preset.Preset);
+	        this.remote = this.convertValues(source["remote"], preset.Preset);
+	        this.err = source["err"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class RemoteSearchRequest {
+	    id: string;
+	    host: string;
+	    root: string;
+	    pattern: string;
+	    maxDepth: number;
+	    limit: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new RemoteSearchRequest(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.id = source["id"];
+	        this.host = source["host"];
+	        this.root = source["root"];
+	        this.pattern = source["pattern"];
+	        this.maxDepth = source["maxDepth"];
+	        this.limit = source["limit"];
+	    }
+	}
+
+}
+
 export namespace config {
 	
 	export class AppSettings {
@@ -224,218 +435,6 @@ export namespace localfs {
 
 }
 
-export namespace main {
-	
-	export class AppInfo {
-	    name: string;
-	    version: string;
-	    repo: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new AppInfo(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.name = source["name"];
-	        this.version = source["version"];
-	        this.repo = source["repo"];
-	    }
-	}
-	// 配置只读/备份状态（由后端 App.GetConfigStatus 返回）。
-	export class ConfigStatus {
-	    read_only: boolean;
-	    error: string;
-	    config_path: string;
-	    backup_path: string;
-	    backup_ok: boolean;
-
-	    static createFrom(source: any = {}) {
-	        return new ConfigStatus(source);
-	    }
-
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.read_only = source["read_only"];
-	        this.error = source["error"];
-	        this.config_path = source["config_path"];
-	        this.backup_path = source["backup_path"];
-	        this.backup_ok = source["backup_ok"];
-	    }
-	}
-	export class LocalSearchOutcome {
-	    hits: localfs.Hit[];
-	    scanned: number;
-	    unreadable: number;
-	    truncated: boolean;
-	    cancelled: boolean;
-	
-	    static createFrom(source: any = {}) {
-	        return new LocalSearchOutcome(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.hits = this.convertValues(source["hits"], localfs.Hit);
-	        this.scanned = source["scanned"];
-	        this.unreadable = source["unreadable"];
-	        this.truncated = source["truncated"];
-	        this.cancelled = source["cancelled"];
-	    }
-	
-		convertValues(a: any, classs: any, asMap: boolean = false): any {
-		    if (!a) {
-		        return a;
-		    }
-		    if (a.slice && a.map) {
-		        return (a as any[]).map(elem => this.convertValues(elem, classs));
-		    } else if ("object" === typeof a) {
-		        if (asMap) {
-		            for (const key of Object.keys(a)) {
-		                a[key] = new classs(a[key]);
-		            }
-		            return a;
-		        }
-		        return new classs(a);
-		    }
-		    return a;
-		}
-	}
-	export class LocalSearchRequest {
-	    id: string;
-	    root: string;
-	    pattern: string;
-	    maxDepth: number;
-	    limit: number;
-	
-	    static createFrom(source: any = {}) {
-	        return new LocalSearchRequest(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.id = source["id"];
-	        this.root = source["root"];
-	        this.pattern = source["pattern"];
-	        this.maxDepth = source["maxDepth"];
-	        this.limit = source["limit"];
-	    }
-	}
-	export class Locations {
-	    bookmarks: config.Bookmark[];
-	    localRecents: config.RecentLocal[];
-	    remoteRecents: config.RecentRemote[];
-	
-	    static createFrom(source: any = {}) {
-	        return new Locations(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.bookmarks = this.convertValues(source["bookmarks"], config.Bookmark);
-	        this.localRecents = this.convertValues(source["localRecents"], config.RecentLocal);
-	        this.remoteRecents = this.convertValues(source["remoteRecents"], config.RecentRemote);
-	    }
-	
-		convertValues(a: any, classs: any, asMap: boolean = false): any {
-		    if (!a) {
-		        return a;
-		    }
-		    if (a.slice && a.map) {
-		        return (a as any[]).map(elem => this.convertValues(elem, classs));
-		    } else if ("object" === typeof a) {
-		        if (asMap) {
-		            for (const key of Object.keys(a)) {
-		                a[key] = new classs(a[key]);
-		            }
-		            return a;
-		        }
-		        return new classs(a);
-		    }
-		    return a;
-		}
-	}
-	export class PathInfo {
-	    path: string;
-	    name: string;
-	    isDir: boolean;
-	    size: number;
-	    err?: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new PathInfo(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.path = source["path"];
-	        this.name = source["name"];
-	        this.isDir = source["isDir"];
-	        this.size = source["size"];
-	        this.err = source["err"];
-	    }
-	}
-	export class Presets {
-	    local: preset.Preset[];
-	    localDisks: preset.Preset[];
-	    remote: preset.Preset[];
-	    err?: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new Presets(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.local = this.convertValues(source["local"], preset.Preset);
-	        this.localDisks = this.convertValues(source["localDisks"], preset.Preset);
-	        this.remote = this.convertValues(source["remote"], preset.Preset);
-	        this.err = source["err"];
-	    }
-	
-		convertValues(a: any, classs: any, asMap: boolean = false): any {
-		    if (!a) {
-		        return a;
-		    }
-		    if (a.slice && a.map) {
-		        return (a as any[]).map(elem => this.convertValues(elem, classs));
-		    } else if ("object" === typeof a) {
-		        if (asMap) {
-		            for (const key of Object.keys(a)) {
-		                a[key] = new classs(a[key]);
-		            }
-		            return a;
-		        }
-		        return new classs(a);
-		    }
-		    return a;
-		}
-	}
-	export class RemoteSearchRequest {
-	    id: string;
-	    host: string;
-	    root: string;
-	    pattern: string;
-	    maxDepth: number;
-	    limit: number;
-	
-	    static createFrom(source: any = {}) {
-	        return new RemoteSearchRequest(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.id = source["id"];
-	        this.host = source["host"];
-	        this.root = source["root"];
-	        this.pattern = source["pattern"];
-	        this.maxDepth = source["maxDepth"];
-	        this.limit = source["limit"];
-	    }
-	}
-
-}
-
 export namespace preset {
 	
 	export class Preset {
@@ -607,3 +606,4 @@ export namespace update {
 	}
 
 }
+

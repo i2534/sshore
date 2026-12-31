@@ -4,11 +4,12 @@ import {
   ListSyncRules, CreateSyncRule, UpdateSyncRule, DeleteSyncRule,
   SyncRuleStates, SyncRuleStats, SyncRuleConflicts, ResolveSyncConflict,
   ConfirmSyncRuleDeletes, PickLocalDir,
-} from '../../wailsjs/go/main/App'
+} from '../../wailsjs/go/app/App'
 import SyncCard from '../components/SyncCard.vue'
 import SyncConflictsDialog from '../components/SyncConflictsDialog.vue'
 import LogPanel from '../components/LogPanel.vue'
 import AppDialog from '../components/AppDialog.vue'
+import AppIcon from '../components/AppIcon.vue'
 import { useLogStore } from '../stores/logs'
 import { useSettingsStore } from '../stores/settings'
 import { useHostsStore } from '../stores/hosts'
@@ -38,6 +39,7 @@ const { dialog, openConfirm, onDialogOk, onDialogCancel } = useConfirmDialog()
 
 const showForm = ref(false)
 const editingId = ref(null)
+const formError = ref('')
 const form = ref(newSyncRuleForm())
 
 const conflictsVisible = ref(false)
@@ -73,21 +75,26 @@ function openCreate() {
   // S3：auto_reconnect 的纯函数兜底是 true，真正的默认取全局设置
   // （后端 App.AutoReconnectDefault，经 settings store 暴露）。
   form.value.auto_reconnect = settingsStore.autoReconnectDefault
-  opError.value = ''
+  formError.value = ''
   showForm.value = true
 }
 
 function openEdit(rule) {
   editingId.value = rule.id
   form.value = syncRuleToForm(rule)
-  opError.value = ''
+  formError.value = ''
   showForm.value = true
+}
+
+function closeForm() {
+  showForm.value = false
+  formError.value = ''
 }
 
 async function submit() {
   const msg = validateSyncRuleForm(form.value)
-  if (msg) { opError.value = msg; return }
-  opError.value = ''
+  if (msg) { formError.value = msg; return }
+  formError.value = ''
   try {
     const payload = formToSyncRule(form.value)
     if (editingId.value) await UpdateSyncRule(payload)
@@ -96,14 +103,14 @@ async function submit() {
     editingId.value = null
     form.value = newSyncRuleForm()
     await refresh()
-  } catch (e) { opError.value = String(e) }
+  } catch (e) { formError.value = String(e) }
 }
 
 async function pickLocalDir() {
   try {
     const dir = await PickLocalDir()
     if (dir) form.value.local_path = dir
-  } catch (e) { opError.value = String(e) }
+  } catch (e) { formError.value = String(e) }
 }
 
 async function remove(rule) {
@@ -239,66 +246,9 @@ onUnmounted(() => { active = false; unsubscribe() })
   <div class="sync">
     <div class="panel ui-panel">
       <div class="toolbar">
-        <button @click="openCreate">+ 新建规则</button>
-        <button @click="refresh">刷新</button>
+        <button class="primary btn-ic" @click="openCreate"><AppIcon name="plus" :size="13" /> 新建规则</button>
+        <button class="btn-ic" @click="refresh"><AppIcon name="refresh" :size="13" /> 刷新</button>
       </div>
-
-      <form v-if="showForm" class="form" @submit.prevent="submit">
-        <div class="row">
-          <label>名称 <input v-model="form.name" placeholder="e.g. prod-conf" /></label>
-          <label>主机
-            <select v-model="form.host" required>
-              <option value="" disabled>选择主机</option>
-              <option v-if="form.host && !hosts.includes(form.host)" :value="form.host">{{ form.host }}</option>
-              <option v-for="h in hosts" :key="h" :value="h">{{ h }}</option>
-            </select>
-          </label>
-          <label>SSH 用户 <input v-model="form.user" placeholder="留空用 ssh 配置默认" /></label>
-          <label>类型
-            <select v-model="form.kind">
-              <option value="dir">目录</option>
-              <option value="file">单文件</option>
-            </select>
-          </label>
-        </div>
-
-        <div class="row">
-          <label class="grow">远端路径 <input v-model="form.remote_path" placeholder="/srv/conf 或 ~/conf" required /></label>
-          <label class="grow">本地路径
-            <input v-model="form.local_path" placeholder="本地目录" required />
-          </label>
-          <button type="button" @click="pickLocalDir">选择目录</button>
-        </div>
-
-        <div class="row">
-          <label>递归深度 <input v-model.number="form.max_depth" type="number" /></label>
-          <label>轮询间隔（秒） <input v-model.number="form.poll_interval_s" type="number" min="1" max="3600" /></label>
-          <label class="check"><input v-model="form.force_poll" type="checkbox" /> 强制轮询</label>
-          <label class="check"><input v-model="form.auto_reconnect" type="checkbox" /> 断线自动重连</label>
-          <!-- S4：编辑模式下后端 UpdateSyncRule 强制 Enabled=false，勾选毫无意义；
-               只在创建时渲染，编辑时改为说明运行状态由开始/停止按钮控制。 -->
-          <label v-if="!editingId" class="check"><input v-model="form.enabled" type="checkbox" /> 启用</label>
-          <span v-else class="hint">运行状态由卡片上的开始/停止按钮控制</span>
-        </div>
-
-        <div class="row">
-          <label class="check">
-            <input v-model="form.mirror_delete" type="checkbox" :disabled="!canMirrorDelete(form.kind)" />
-            镜像删除（远端删除时同步删除本地）
-          </label>
-          <span v-if="mirrorDeleteHint(form.kind)" class="hint">{{ mirrorDeleteHint(form.kind) }}</span>
-        </div>
-
-        <label class="block">排除项（每行一条，支持 .git/ 或 *.swp）
-          <textarea v-model="form.excludesText" rows="3" placeholder=".git/"></textarea>
-          <span class="hint">已预填后端默认排除项（.git/、node_modules/、*.swp、*~、.DS_Store，镜像 internal/config/store.go:83-85）。清空文本框表示不排除任何路径，请谨慎。</span>
-        </label>
-
-        <div class="row">
-          <button type="submit">{{ editingId ? '保存' : '创建' }}</button>
-          <button type="button" @click="showForm = false">取消</button>
-        </div>
-      </form>
 
       <SyncCard v-for="r in rules" :key="r.id" :rule="r" :state="states[r.id]" :stats="statsOf(stats, r.id)"
         log-scope="sync" @edit="openEdit" @remove="remove" @log="toggleLog" @conflicts="openConflicts"
@@ -315,6 +265,88 @@ onUnmounted(() => { active = false; unsubscribe() })
       <LogPanel :rules="rules" :source-types="SOURCE_TYPES" scope="sync" />
     </div>
 
+    <div v-if="showForm" class="ui-overlay" tabindex="-1" @keydown.stop>
+      <div class="dialog" role="dialog" aria-modal="true" :aria-label="editingId ? '编辑同步规则' : '新建同步规则'">
+        <div class="dhead">
+          <span class="dtitle">{{ editingId ? '编辑同步规则' : '新建同步规则' }}</span>
+          <button type="button" class="dclose" aria-label="关闭" @click="closeForm">×</button>
+        </div>
+        <form class="dform" @submit.prevent="submit">
+          <div class="dbody">
+            <div class="grid">
+              <label class="field">
+                <span>名称</span>
+                <input v-model="form.name" placeholder="e.g. prod-conf" />
+              </label>
+              <label class="field">
+                <span>主机</span>
+                <select v-model="form.host" required>
+                  <option value="" disabled>选择主机</option>
+                  <option v-if="form.host && !hosts.includes(form.host)" :value="form.host">{{ form.host }}</option>
+                  <option v-for="h in hosts" :key="h" :value="h">{{ h }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>SSH 用户</span>
+                <input v-model="form.user" placeholder="留空用 ssh 配置默认" />
+              </label>
+              <label class="field">
+                <span>类型</span>
+                <select v-model="form.kind">
+                  <option value="dir">目录</option>
+                  <option value="file">单文件</option>
+                </select>
+              </label>
+              <label class="field span-2">
+                <span>远端路径</span>
+                <input v-model="form.remote_path" placeholder="/srv/conf 或 ~/conf" required />
+              </label>
+              <div class="field span-2">
+                <span>本地路径</span>
+                <div class="input-btn">
+                  <input v-model="form.local_path" placeholder="本地目录" required />
+                  <button type="button" @click="pickLocalDir">选择目录</button>
+                </div>
+              </div>
+              <label class="field">
+                <span>递归深度</span>
+                <input v-model.number="form.max_depth" type="number" />
+              </label>
+              <label class="field">
+                <span>轮询间隔（秒）</span>
+                <input v-model.number="form.poll_interval_s" type="number" min="1" max="3600" />
+              </label>
+              <div class="checks span-2">
+                <label class="check"><input v-model="form.force_poll" type="checkbox" /> <span>强制轮询</span></label>
+                <label class="check"><input v-model="form.auto_reconnect" type="checkbox" /> <span>断线自动重连</span></label>
+                <!-- S4：编辑模式下后端 UpdateSyncRule 强制 Enabled=false，勾选毫无意义；
+                     只在创建时渲染，编辑时改为说明运行状态由开始/停止按钮控制。 -->
+                <label v-if="!editingId" class="check"><input v-model="form.enabled" type="checkbox" /> <span>启用</span></label>
+                <span v-else class="hint">运行状态由卡片上的开始/停止按钮控制</span>
+              </div>
+              <div class="mirror-row span-2">
+                <label class="check">
+                  <input v-model="form.mirror_delete" type="checkbox" :disabled="!canMirrorDelete(form.kind)" />
+                  <span>镜像删除（远端删除时同步删除本地）</span>
+                </label>
+                <span v-if="mirrorDeleteHint(form.kind)" class="hint">{{ mirrorDeleteHint(form.kind) }}</span>
+              </div>
+              <label class="field span-2">
+                <span>排除项（每行一条，支持 .git/ 或 *.swp）</span>
+                <textarea v-model="form.excludesText" rows="3" placeholder=".git/"></textarea>
+                <span class="hint">已预填后端默认排除项（.git/、node_modules/、*.swp、*~、.DS_Store，镜像 internal/config/store.go:83-85）。清空文本框表示不排除任何路径，请谨慎。</span>
+              </label>
+            </div>
+            <p v-if="formError" class="form-err">{{ formError }}</p>
+          </div>
+          <div class="dbtns">
+            <button type="button" @click="closeForm">取消</button>
+            <button type="submit" class="primary">{{ editingId ? '保存' : '创建' }}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <SyncConflictsDialog :visible="conflictsVisible" :conflicts="conflicts"
       :rule-name="conflictsFor.name" :error-text="conflictsError" :busy="resolveBusy"
       @close="conflictsVisible = false"
@@ -329,13 +361,55 @@ onUnmounted(() => { active = false; unsubscribe() })
 .sync { display: flex; height: 100%; gap: 12px; }
 .panel { flex: 1; padding: 12px; overflow: auto; }
 .toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
-.form { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); }
-.row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
-.row label { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-12); color: var(--text-dim); }
-.row label.check { flex-direction: row; align-items: center; gap: 6px; }
-.row label.grow { flex: 1; min-width: 220px; }
-.block { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-12); color: var(--text-dim); }
-.hint { color: var(--text-faint); font-size: var(--fs-12); }
+.btn-ic { display: inline-flex; align-items: center; gap: 5px; }
+.dialog {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  width: 580px;
+  max-width: 94vw;
+  max-height: 88vh;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+}
+.dhead { display: flex; align-items: center; justify-content: space-between; padding: 14px 20px 10px; border-bottom: 1px solid var(--border); flex: 0 0 auto; }
+.dtitle { font-weight: 600; color: var(--text); }
+.dclose { background: none; border: none; color: var(--text-dim); font-size: var(--fs-20); line-height: 1; cursor: pointer; padding: 2px 8px; border-radius: 4px; height: auto; }
+.dclose:hover { background: var(--surface-hover); color: var(--text); }
+.dform { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.dbody { flex: 1 1 auto; overflow-y: auto; padding: 16px 20px; }
+.dbtns { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 20px 14px; border-top: 1px solid var(--border); flex: 0 0 auto; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.span-2 { grid-column: 1 / -1; }
+.field { display: flex; flex-direction: column; gap: 5px; font-size: var(--fs-12); color: var(--text-dim); }
+.field input, .field select { width: 100%; background-color: var(--surface); }
+.field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  resize: vertical;
+}
+.field textarea:focus { outline: none; border-color: var(--accent); }
+.field textarea::placeholder { color: var(--text-faint); }
+.input-btn { display: flex; gap: 8px; align-items: center; }
+.input-btn input { flex: 1; min-width: 0; }
+.input-btn button { flex: 0 0 auto; white-space: nowrap; }
+.checks { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.mirror-row { display: flex; flex-direction: column; gap: 4px; }
+.check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-13); color: var(--text); cursor: pointer; }
+.check input { width: auto; height: auto; margin: 0; padding: 0; background: none; border: none; cursor: pointer; }
+.hint { color: var(--text-faint); font-size: var(--fs-12); line-height: 1.45; }
+.form-err { margin: 12px 0 0; color: var(--danger); font-size: var(--fs-12); }
 .empty { color: var(--text-faint); }
 .empty.err { color: var(--danger); }
 </style>

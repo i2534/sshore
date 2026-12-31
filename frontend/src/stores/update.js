@@ -3,7 +3,7 @@ import { EventsOn } from "../../wailsjs/runtime/runtime";
 import {
   GetUpdateInfo, CheckUpdate, StartUpdateDownload, CancelUpdateDownload,
   ApplyUpdateAndRestart, DiscardUpdateDownload, SkipUpdateVersion, ClearSkippedUpdate, OpenReleasePage,
-} from "../../wailsjs/go/main/App";
+} from "../../wailsjs/go/app/App";
 
 // 后端契约（internal/update.UpdateInfo）的完整空快照：applyState 收到的是**完整**快照，
 // 用 emptyInfo 展开而不是与旧值合并，避免上一轮下载的瞬时 done/total 残留到新状态。

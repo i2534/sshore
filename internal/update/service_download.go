@@ -134,8 +134,10 @@ func (s *Service) download(ctx context.Context, seq uint64) {
 	defer os.RemoveAll(partDir)
 	part := filepath.Join(partDir, "archive.part")
 	err = client.Download(ctx, archiveAsset.URL, part, DownloadOpt{
-		IdleTimeout: 30 * time.Second,
-		Throttle:    200 * time.Millisecond,
+		IdleTimeout:  45 * time.Second,
+		Throttle:     200 * time.Millisecond,
+		MaxRetries:   4,
+		RetryBackoff: time.Second,
 		Progress: func(done, total int64) {
 			percent := -1
 			if total > 0 {
@@ -159,7 +161,7 @@ func (s *Service) download(ctx context.Context, seq uint64) {
 		return
 	}
 
-	csBytes, err := fetchBytes(ctx, doer, csAsset.URL, 1<<20)
+	csBytes, err := fetchBytes(ctx, doer, csAsset.URL, 1<<20, client.UserAgent)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			s.finishCanceledDownload()
@@ -223,33 +225,69 @@ func (s *Service) finishCanceledDownload() {
 	s.mu.Unlock()
 }
 
-// fetchBytes 取小文件（校验文件），带大小上限。
-func fetchBytes(ctx context.Context, d Doer, rawURL string, limit int64) ([]byte, error) {
+// fetchBytes 取小文件（校验文件），带大小上限与瞬断重试。
+func fetchBytes(ctx context.Context, d Doer, rawURL string, limit int64, userAgent ...string) ([]byte, error) {
 	if d == nil {
 		return nil, errors.New("未配置 HTTP 客户端")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
+	ua := ""
+	if len(userAgent) > 0 {
+		ua = userAgent[0]
 	}
-	resp, err := d.Do(req)
-	if err != nil {
-		return nil, err
+	const maxAttempts = 4 // 首次 + 3 次重试
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			if err := waitRetry(ctx, 500*time.Millisecond, attempt-1); err != nil {
+				return nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
+		}
+		resp, err := d.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, errRedirectBlocked) {
+				return nil, err
+			}
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("拉取 %s 失败：HTTP %d", rawURL, resp.StatusCode)
+			if isRetryableHTTPStatus(resp.StatusCode) {
+				continue
+			}
+			return nil, lastErr
+		}
+		// 多读 1 字节判断是否超限：旧实现 LimitReader 静默截断，超大校验文件会被
+		// 当成截断内容解析，错误信息误导。
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		_ = resp.Body.Close()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(err, errRedirectBlocked) {
+				return nil, err
+			}
+			lastErr = err
+			continue
+		}
+		if int64(len(data)) > limit {
+			return nil, fmt.Errorf("拉取 %s 失败：响应超过大小上限 %d 字节", rawURL, limit)
+		}
+		return data, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("拉取 %s 失败：HTTP %d", rawURL, resp.StatusCode)
-	}
-	// 多读 1 字节判断是否超限：旧实现 LimitReader 静默截断，超大校验文件会被
-	// 当成截断内容解析，错误信息误导。
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("拉取 %s 失败：响应超过大小上限 %d 字节", rawURL, limit)
-	}
-	return data, nil
+	return nil, lastErr
 }
 
 // CancelDownload 取消在飞下载（幂等）。
@@ -465,6 +503,8 @@ func readSidecar(path string) (string, error) {
 	return "", fmt.Errorf("sidecar 为空")
 }
 
+var errRedirectBlocked = errors.New("重定向被策略拒绝")
+
 // withSameOriginRedirects 为 *http.Client 副本安装 CheckRedirect：重定向目标必须
 // 仍满足 SameOrigin(source, target)，防止资产/校验文件被 302 到不受信主机（M8）。
 // 非 *http.Client 的注入 Doer 原样返回（测试用 doerFunc 不走重定向）。
@@ -477,7 +517,7 @@ func withSameOriginRedirects(d Doer, source string) Doer {
 	prev := c.CheckRedirect
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
-			return errors.New("重定向次数过多")
+			return fmt.Errorf("%w: 重定向次数过多", errRedirectBlocked)
 		}
 		if prev != nil {
 			if err := prev(req, via); err != nil {
@@ -485,7 +525,7 @@ func withSameOriginRedirects(d Doer, source string) Doer {
 			}
 		}
 		if !SameOrigin(source, req.URL.String()) {
-			return fmt.Errorf("重定向目标不在受信主机集合内：%s", req.URL.Host)
+			return fmt.Errorf("%w: 重定向目标不在受信主机集合内：%s", errRedirectBlocked, req.URL.Host)
 		}
 		return nil
 	}

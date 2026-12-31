@@ -7,10 +7,10 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { runSetup } from './sfcHarness'
 import { makeSftpEnv } from './sftpTestEnv'
-import * as App from '../../wailsjs/go/main/App'
+import * as App from '../../wailsjs/go/app/App'
 import * as runtime from '../../wailsjs/runtime/runtime'
 
-vi.mock('../../wailsjs/go/main/App', async () => (await import('./sftpMockBindings')).makeAppMock())
+vi.mock('../../wailsjs/go/app/App', async () => (await import('./sftpMockBindings')).makeAppMock())
 vi.mock('../../wailsjs/runtime/runtime', async () => (await import('./sftpMockBindings')).makeRuntimeMock())
 
 describe('SftpView 启动恢复不被 locations.load 失败中断（V2）', () => {

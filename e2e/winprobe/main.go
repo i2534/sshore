@@ -1,21 +1,14 @@
-// winprobe 是 Task 0 的 Windows 真机探测程序（原 probe2.exe），用于复核
-// docs/windows-acceptance-checklist.md §2 的四项判定边界。它只依赖系统 ssh 与
-// github.com/pkg/sftp，不依赖 sshore 本身；客户机没有 Go 工具链时，在宿主交叉构建后
-// scp 投放（见清单 §2 的命令）。
+// winprobe 是 Windows 真机探测程序，用于复核系统 OpenSSH + pkg/sftp 在目标 Windows
+// 主机上的关键行为边界（`-s` 参数顺序、`posix-rename@openssh.com` 扩展、`Rename` /
+// `PosixRename` 语义、Seek 续写行为及无效子系统 stderr 报错）。它只依赖系统 ssh 与
+// github.com/pkg/sftp，不依赖 sshore 本身；目标机无 Go 工具链时可交叉构建后 scp 投放。
 //
-// 判定项与 Task 0 报告 / probe.md 的对应关系：
-//   - -s 前置/后置：两种写法都要能起子系统；
-//   - posix-rename@openssh.com：扩展被服务端通告（Task 0 证据弱，仅一行 ext/value）；
-//   - plain Rename 到已存在目标按期望失败、PosixRename 真覆盖（证据强）；
-//   - Seek(3)/Seek(5)/Seek(7) 续写：文件内部回填、恰好末尾、越过 EOF（空洞补 0）；
-//   - 不存在的子系统请求：ssh 会把含 "subsystem request failed" 的 stderr 打出来。
-//
-// 用法（客户机 PowerShell；参数可省，默认值即 Task 0 那台机器的形态）：
+// 用法（Windows PowerShell）：
 //
 //	winprobe.exe -host 127.0.0.1 -port 22 -key C:/Users/lan/.ssh/id_winlocal -base C:/Users/lan/winprobe/data
 //
-// 注意 -port 是客户机自己 sshd 的监听端口（自连 127.0.0.1）；从宿主经 NAT 转发访问时
-// 用的是另一侧的 2222，别混。
+// 注意 -port 是目标机自身 sshd 的监听端口（自连 127.0.0.1）；从宿主经 NAT 转发访问时
+// 用的是另一侧的映射端口（如 2222），请勿混淆。
 package main
 
 import (

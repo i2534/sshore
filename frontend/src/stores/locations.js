@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import {
   ListLocations, ListPresets, AddBookmark, RemoveBookmark, AddLocalRecent, AddRemoteRecent,
-} from '../../wailsjs/go/main/App'
+} from '../../wailsjs/go/app/App'
 // 依赖方向单向：locations.js → sftpui.js（sftpui.js 绝不反向 import，避免成环）。
 // 镜像用到的 noteLocalPath/noteRemotePath 是纯内存 action，内部不发任何 IPC。
 import { useSftpUIStore } from './sftpui'

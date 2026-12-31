@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
 import { useLogStore } from '../stores/logs'
-import { fmtLogTime } from '../utils/time'
+import { fmtLogTime, fmtLogFullTime } from '../utils/time'
 import { sourceLabels, logMatches } from '../utils/logfilter'
 
 const props = defineProps({
@@ -121,8 +121,10 @@ watch(() => [filter.value.source, filter.value.level], async () => {
       <button @click="logStore.clear()">清空</button>
     </div>
     <div ref="linesEl" class="loglines" @scroll="onScroll">
-      <div v-for="(l, i) in visibleLogs" :key="i" :class="'level-' + l.level">
-        {{ fmtLogTime(l.ts) }} [{{ l.level.toUpperCase() }}] {{ l.message }}
+      <div v-for="(l, i) in visibleLogs" :key="i" :class="['logrow', 'level-' + l.level]">
+        <span class="log-ts" :title="fmtLogFullTime(l.ts)">{{ fmtLogTime(l.ts) }}</span>
+        <span class="log-lvl">[{{ l.level.toUpperCase() }}]</span>
+        <span class="log-msg">{{ l.message }}</span>
       </div>
     </div>
   </div>
@@ -143,7 +145,12 @@ watch(() => [filter.value.source, filter.value.level], async () => {
 .logbar input, .logbar select, .logbar button { font-size: var(--fs-12); }
 .logbar input, .logbar button { padding: 4px 8px; }
 .logbar select { padding: 4px 24px 4px 8px; } /* 右侧给自定义下拉箭头留位 */
-.loglines { flex: 1; overflow: auto; font-family: monospace; font-size: var(--fs-12); color: var(--text-dim); }
-.level-error { color: var(--danger); }
-.level-warn { color: var(--warning); }
+.loglines { flex: 1; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--fs-12); line-height: 1.55; color: var(--text-dim); }
+.logrow { display: flex; gap: 6px; padding: 1px 4px; border-radius: 3px; }
+.logrow:hover { background: var(--surface-hover); }
+.log-ts { color: var(--text-faint); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.log-lvl { font-weight: 600; flex-shrink: 0; }
+.log-msg { min-width: 0; word-break: break-word; color: var(--text-dim); }
+.level-error .log-lvl, .level-error .log-msg { color: var(--danger); }
+.level-warn .log-lvl, .level-warn .log-msg { color: var(--warning); }
 </style>

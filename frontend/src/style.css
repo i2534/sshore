@@ -1,20 +1,25 @@
 :root {
-  /* sshore dark theme design tokens */
-  --bg: rgba(27, 38, 54, 1);
-  --bg-elev: #1e293b;
-  --surface: #22304a;
-  --surface-hover: #2a3a56;
-  --border: #33415f;
-  --border-strong: #455677;
-  --text: #e6ebf2;
-  --text-dim: #94a3b8;
-  --text-faint: #64748b;
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --success: #22c55e;
-  --warning: #eab308;
-  --danger: #ef4444;
-  --seed: #f59e0b;
+  /* sshore dark theme design tokens (softened to reduce glare) */
+  --bg: #141923;
+  --bg-elev: #19202d;
+  --surface: #1d2534;
+  --surface-hover: #253044;
+  --border: #2a3447;
+  --border-strong: #3a4760;
+  --text: #cfd7e3;
+  --text-dim: #8c9bb0;
+  --text-faint: #637288;
+  --accent: #4c82c8;
+  --accent-hover: #3f72b5;
+  --success: #4ea874;
+  --warning: #c99b42;
+  --danger: #cf6363;
+  --seed: #c99b42;
+  --accent-soft: rgba(76, 130, 200, 0.14);
+  --danger-soft: rgba(207, 99, 99, 0.14);
+  --warning-soft: rgba(201, 155, 66, 0.14);
+  --success-soft: rgba(78, 168, 116, 0.14);
+  --folder-color: #c8964e;
   /* UI 设置相关变量（由前端按用户设置覆盖） */
   --ui-scale: 1;
   /* 所有 button/input/select 的统一高度：唯一来源。
@@ -25,21 +30,21 @@
   --font-latin: -apple-system, BlinkMacSystemFont, "Segoe UI", "Roboto", "Helvetica Neue", Arial;
   --font-cjk: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Microsoft JhengHei", "WenQuanYi Micro Hei";
   /* 强调色/危险色底上的文字色，统一避免各处硬编码 #fff */
-  --on-accent: #fff;
-  --on-danger: #fff;
+  --on-accent: #eef3fa;
+  --on-danger: #f5ecec;
   /* 右键菜单语义色（N2）：面板与不同类别菜单项拉开底色，hover 再加深一档 */
-  --menu-panel: #24344f;
-  --menu-item: #2e3d59;
-  --menu-item-normal: #2e3d59;
+  --menu-panel: #1d2738;
+  --menu-item: #243045;
+  --menu-item-normal: #243045;
   --menu-item-transfer: #1d4d7a;
-  --menu-item-edit: #3d5228;
-  --menu-item-danger: #5b2226;
-  --menu-item-hover: #3d547a;
-  --menu-item-normal-hover: #3d547a;
-  --menu-item-transfer-hover: #2a6aa8;
-  --menu-item-edit-hover: #4d6335;
-  --menu-item-danger-hover: #8a3236;
-  --menu-item-disabled: #26334a;
+  --menu-item-edit: #334525;
+  --menu-item-danger: #4e2226;
+  --menu-item-hover: #2f3e59;
+  --menu-item-normal-hover: #2f3e59;
+  --menu-item-transfer-hover: #255f94;
+  --menu-item-edit-hover: #415630;
+  --menu-item-danger-hover: #6e2d32;
+  --menu-item-disabled: #1e283a;
   /* 字号层级（每个都随 --ui-scale 缩放，使“字号”设置全局生效） */
   --fs-11: calc(11px * var(--ui-scale));
   --fs-12: calc(12px * var(--ui-scale));
@@ -69,6 +74,11 @@
   --warning: #d97706;
   --danger: #dc2626;
   --seed: #d97706;
+  --accent-soft: rgba(37, 99, 235, 0.1);
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --warning-soft: rgba(217, 119, 6, 0.12);
+  --success-soft: rgba(22, 163, 74, 0.1);
+  --folder-color: #d97706;
   --menu-panel: #ffffff;
   --menu-item: #f1f5f9;
   --menu-item-normal: #f1f5f9;
@@ -93,7 +103,8 @@ body {
   margin: 0;
   color: var(--text);
   font-family: var(--font-latin), var(--font-cjk), sans-serif;
-  font-size: var(--fs-16);
+  font-size: var(--fs-14);
+  -webkit-font-smoothing: antialiased;
 }
 
 @font-face {
@@ -110,6 +121,7 @@ body {
 
 button, input, select {
   font: inherit;
+  font-size: var(--fs-13);
   color: var(--text);
   background: var(--surface);
   border: 1px solid var(--border);
@@ -135,17 +147,24 @@ button, select { display: inline-flex; align-items: center; justify-content: cen
 
 button {
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
+  gap: 5px;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   background: var(--surface-hover);
   border-color: var(--border-strong);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 button.active {
   background: var(--accent);
   border-color: var(--accent);
+  color: var(--on-accent);
 }
 
 button.primary {
@@ -154,9 +173,37 @@ button.primary {
   color: var(--on-accent);
 }
 
-button.primary:hover {
+button.primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: var(--accent-hover);
+}
+
+button.ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-dim);
+}
+
+button.ghost:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+button.danger:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+button.success {
+  background: var(--success-soft);
+  border-color: var(--success);
+  color: var(--success);
+}
+
+button.success:hover:not(:disabled) {
+  background: var(--success);
+  color: var(--on-accent);
 }
 
 input:not([type="checkbox"]):not([type="radio"]), select {
@@ -202,9 +249,29 @@ input::placeholder {
 .ui-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
   z-index: 2000;
+}
+
+/* 纤细滚动条（深浅主题随 CSS 变量自适应） */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
 }

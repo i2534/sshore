@@ -14,7 +14,7 @@ const read = (p) => readFileSync(resolve(here, p), "utf8");
 
 // 把 Wails 绑定/事件运行时挡在测试之外：本文件只需要 store 的纯派生行为。
 const backend = vi.hoisted(() => ({ listeners: new Map() }));
-vi.mock("../../wailsjs/go/main/App", () => ({
+vi.mock("../../wailsjs/go/app/App", () => ({
   GetUpdateInfo: async () => null,
   CheckUpdate: async () => ({}),
   StartUpdateDownload: async () => {},

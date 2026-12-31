@@ -6,10 +6,10 @@ import { setActivePinia, createPinia } from 'pinia'
 import { runSetup } from './sfcHarness'
 import { makeSftpEnv } from './sftpTestEnv'
 import * as sel from '../utils/selection'
-import * as App from '../../wailsjs/go/main/App'
+import * as App from '../../wailsjs/go/app/App'
 import * as runtime from '../../wailsjs/runtime/runtime'
 
-vi.mock('../../wailsjs/go/main/App', async () => (await import('./sftpMockBindings')).makeAppMock())
+vi.mock('../../wailsjs/go/app/App', async () => (await import('./sftpMockBindings')).makeAppMock())
 vi.mock('../../wailsjs/runtime/runtime', async () => (await import('./sftpMockBindings')).makeRuntimeMock())
 
 const EXPOSE = ['removeSelected', 'remoteSelection', 'transfers', 'host', 'remotePath', 'onDialogOk']

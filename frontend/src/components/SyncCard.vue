@@ -1,7 +1,8 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { StartSyncRule, StopSyncRule, RetrySyncRuleFailures } from '../../wailsjs/go/main/App'
+import { StartSyncRule, StopSyncRule, RetrySyncRuleFailures } from '../../wailsjs/go/app/App'
 import { useLogStore } from '../stores/logs'
+import AppIcon from './AppIcon.vue'
 import {
   stateLabel, dotClass, probeBadge, countsOf, alignText, currentFileName,
   deleteSummary, retryable, kindLabel, ruleLabel,
@@ -76,55 +77,73 @@ async function retry() {
       <span class="name">{{ ruleLabel(rule) }}</span>
       <span :class="['badge', badge.level]" :title="badge.title">{{ badge.text }}</span>
       <span v-if="sourceMissing" class="badge err" title="远端根目录不可见，已暂停删除直到对账确认">源缺失</span>
-      <span class="meta">{{ kindLabel(rule.kind) }} · {{ rule.host }}:{{ rule.remote_path }} → {{ rule.local_path }}</span>
-      <span class="state">{{ stateLabel(state) }}</span>
+      <span :class="['state', dot]">{{ stateLabel(state) }}</span>
+      <button :class="['toggle-btn', { primary: !rule.enabled }]" :disabled="busy" @click="toggle">
+        <AppIcon :name="rule.enabled ? 'stop' : 'play'" :size="12" />
+        {{ rule.enabled ? '停止' : '启动' }}
+      </button>
+    </div>
+
+    <div class="path-line" :title="`${rule.host}:${rule.remote_path} → ${rule.local_path}`">
+      {{ kindLabel(rule.kind) }} · {{ rule.host }}:{{ rule.remote_path }} → {{ rule.local_path }}
     </div>
 
     <div class="counts">
-      <span v-for="c in counts" :key="c.key" :class="{ warn: c.key === 'conflicts' && c.value > 0 }">
-        {{ c.label }} {{ c.value }}
+      <span v-for="c in counts" :key="c.key" :class="['metric', { warn: c.key === 'conflicts' && c.value > 0, err: c.key === 'failed' && c.value > 0 }]">
+        {{ c.label }} <b>{{ c.value }}</b>
       </span>
       <span v-if="align" class="align">{{ align }}</span>
       <span v-if="current" class="current" :title="current">· {{ current }}</span>
     </div>
 
     <div class="actions">
-      <button class="ghost" @click="emit('edit', rule)">编辑</button>
-      <button class="ghost danger" @click="emit('remove', rule)">删除</button>
-      <button class="ghost" :class="{ on: logOn }" @click="emit('log', rule)">日志</button>
-      <button v-if="conflicts > 0" class="ghost warn-btn" @click="emit('conflicts', rule)">冲突 {{ conflicts }}</button>
-      <button v-if="pending" class="ghost warn-btn"
+      <button v-if="conflicts > 0" class="ghost warn-btn act-btn" @click="emit('conflicts', rule)">冲突 {{ conflicts }}</button>
+      <button v-if="pending" class="ghost warn-btn act-btn"
         @click="emit('confirmDeletes', { rule, fingerprint: pending.fingerprint, count: pending.count })">
         确认删除 {{ pending.count }}
       </button>
-      <button v-if="canRetry" class="ghost" :disabled="busy" @click="retry">重试失败</button>
-      <button :disabled="busy" @click="toggle">{{ rule.enabled ? '停止' : '启动' }}</button>
+      <button v-if="canRetry" class="ghost act-btn" :disabled="busy" @click="retry">重试失败</button>
+      <div class="actions-right">
+        <button class="ghost act-btn" @click="emit('edit', rule)"><AppIcon name="edit" :size="12" />编辑</button>
+        <button class="ghost act-btn" :class="{ on: logOn }" @click="emit('log', rule)"><AppIcon name="terminal" :size="12" />日志</button>
+        <button class="ghost danger act-btn" @click="emit('remove', rule)"><AppIcon name="trash" :size="12" />删除</button>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: var(--bg-elev); }
-.head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.name { font-weight: 600; color: var(--text); }
-.meta { color: var(--text-dim); font-size: var(--fs-12); }
-.state { margin-left: auto; color: var(--text-dim); font-size: var(--fs-12); }
+.card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: var(--bg-elev); transition: border-color 0.15s; }
+.card:hover { border-color: var(--border-strong); }
+.head { display: flex; align-items: center; gap: 8px; }
+.name { font-weight: 600; font-size: var(--fs-13); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.state { margin-left: auto; font-size: var(--fs-11); color: var(--text-faint); white-space: nowrap; }
+.state.on { color: var(--success); }
+.state.warn { color: var(--warning); }
+.state.err { color: var(--danger); }
+.toggle-btn { height: calc(24px * var(--ui-scale)); font-size: var(--fs-12); padding: 0 10px; white-space: nowrap; flex-shrink: 0; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .dot.on { background: var(--success); }
 .dot.warn { background: var(--warning); }
 .dot.err { background: var(--danger); }
 .dot.off { background: var(--text-faint); }
-.badge { font-size: var(--fs-12); padding: 1px 6px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-dim); }
+.badge { font-size: var(--fs-11); padding: 1px 6px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text-dim); white-space: nowrap; }
 .badge.ok { color: var(--text-dim); }
-.badge.warn { color: var(--warning); border-color: var(--warning); }
-.badge.err { color: var(--danger); border-color: var(--danger); }
-.counts { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; color: var(--text-dim); font-size: var(--fs-12); }
-.counts .warn { color: var(--warning); }
+.badge.warn { color: var(--warning); border-color: var(--warning); background: var(--warning-soft); }
+.badge.err { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+.path-line { margin-top: 6px; color: var(--text-dim); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: var(--fs-12); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.counts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; color: var(--text-dim); font-size: var(--fs-11); font-variant-numeric: tabular-nums; }
+.metric { padding: 1px 6px; border-radius: 4px; background: var(--surface); }
+.metric b { font-weight: 600; color: var(--text); }
+.metric.warn { color: var(--warning); background: var(--warning-soft); }
+.metric.warn b { color: var(--warning); }
+.metric.err { color: var(--danger); background: var(--danger-soft); }
+.metric.err b { color: var(--danger); }
 .counts .align { color: var(--accent); }
-.counts .current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; }
-.actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-.ghost { background: transparent; }
-.ghost.on { color: var(--accent); }
-.ghost.danger { color: var(--danger); }
-.ghost.warn-btn { color: var(--warning); }
+.counts .current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 36ch; color: var(--text-faint); }
+.actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--surface); }
+.actions-right { display: flex; gap: 4px; margin-left: auto; }
+.act-btn { height: calc(22px * var(--ui-scale)); font-size: var(--fs-11); padding: 0 7px; white-space: nowrap; }
+.ghost.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.ghost.warn-btn { color: var(--warning); border-color: var(--warning); background: var(--warning-soft); }
 </style>
