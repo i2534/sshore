@@ -245,3 +245,31 @@ func TestPollSourceFileRootEmitsBasename(t *testing.T) {
 		t.Fatal("未收到文件根变更事件")
 	}
 }
+
+func TestPollSourceTakeInitialSnapshot(t *testing.T) {
+	fs := newFakeRemote()
+	fs.set("/r", file("a.txt"))
+	tk := newFakeTicker()
+	src := NewPollSource(fs.list, DetectOpts{RemotePath: "/r"}, 0, nil, tk.after, func(string, string) {})
+	if _, ok := src.TakeInitialSnapshot(); ok {
+		t.Fatal("Start 前不应有初始快照")
+	}
+	if _, err := src.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer src.Close()
+
+	snap, ok := src.TakeInitialSnapshot()
+	if !ok {
+		t.Fatal("Start 首轮扫描后应缓存初始快照")
+	}
+	if !snap.Complete || len(snap.Entries) != 1 {
+		t.Fatalf("初始快照内容异常: %+v", snap)
+	}
+	if _, ok := snap.Entries["a.txt"]; !ok {
+		t.Fatalf("初始快照应包含 a.txt: %+v", snap.Entries)
+	}
+	if _, ok := src.TakeInitialSnapshot(); ok {
+		t.Fatal("TakeInitialSnapshot 应消费并清空缓存")
+	}
+}

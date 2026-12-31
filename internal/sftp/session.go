@@ -102,14 +102,17 @@ func (s *Session) close() {
 // DialFunc 由 GoBackend 提供（起 ssh -s sftp + NewClientPipe）。
 type DialFunc func(host, user string) (*Session, error)
 
-// Pool 是 (host,user) → 会话池。传输并发上限 1（FIFO 排队）；idle 上限 2/键（LRU）。
+// DialContextFunc is the context-aware variant of DialFunc.
+type DialContextFunc func(ctx context.Context, host, user string) (*Session, error)
+
+// Pool 是 (host,user) → 会话池。传输并发上限 1/host（FIFO 排队）；idle 上限 2/键（LRU）。
 type Pool struct {
-	mu        sync.Mutex
-	dial      DialFunc
-	idle      map[string][]*Session
-	transfers int
-	queue     chan struct{} // 传输并发额度（容量 1）
-	all       map[*Session]struct{}
+	mu         sync.Mutex
+	dial       DialFunc
+	dialCtx    DialContextFunc
+	idle       map[string][]*Session
+	hostQueues map[string]chan struct{} // 按 host 的传输并发额度（每 host 容量 1）
+	all        map[*Session]struct{}
 
 	// onConnected 在池真正建出一条会话后被调用（host,user）。GoBackend 用它把 Connected
 	// 置为粘性 true 并记住最近握手凭据；为 nil 时 no-op（纯池测试不关心连接意图）。
@@ -122,9 +125,78 @@ func NewPool(d DialFunc) *Pool {
 
 // NewPoolWithConnected 额外注入「成功建立会话」的回调（Task 13 的粘性 Connected）。
 func NewPoolWithConnected(d DialFunc, onConnected func(host, user string)) *Pool {
-	q := make(chan struct{}, 1)
-	q <- struct{}{}
-	return &Pool{dial: d, idle: map[string][]*Session{}, queue: q, all: map[*Session]struct{}{}, onConnected: onConnected}
+	return &Pool{
+		dial:        d,
+		idle:        map[string][]*Session{},
+		hostQueues:  map[string]chan struct{}{},
+		all:         map[*Session]struct{}{},
+		onConnected: onConnected,
+	}
+}
+
+// SetDialContext installs a context-aware dialer on the pool.
+func (p *Pool) SetDialContext(d DialContextFunc) {
+	p.mu.Lock()
+	p.dialCtx = d
+	p.mu.Unlock()
+}
+
+func (p *Pool) dialWithCtx(ctx context.Context, host, user string) (*Session, error) {
+	p.mu.Lock()
+	d := p.dial
+	dc := p.dialCtx
+	p.mu.Unlock()
+	if d != nil {
+		return d(host, user)
+	}
+	return dc(ctx, host, user)
+}
+
+func (p *Pool) hostQueue(host string) chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hostQueues == nil {
+		p.hostQueues = map[string]chan struct{}{}
+	}
+	q, ok := p.hostQueues[host]
+	if !ok {
+		q = make(chan struct{}, 1)
+		q <- struct{}{}
+		p.hostQueues[host] = q
+	}
+	return q
+}
+
+func (p *Pool) queueLen(host string) int {
+	return len(p.hostQueue(host))
+}
+
+func (p *Pool) popIdle(host, user string) *Session {
+	key := host + "\x00" + user
+	for {
+		p.mu.Lock()
+		lst := p.idle[key]
+		if len(lst) == 0 {
+			p.mu.Unlock()
+			return nil
+		}
+		s := lst[len(lst)-1]
+		p.idle[key] = lst[:len(lst)-1]
+		if len(p.idle[key]) == 0 {
+			delete(p.idle, key)
+		}
+		if s.Closed() {
+			// 已关闭（典型成因：Cancel 在 Release 入 idle 之后才 close）：绝不交出。
+			// close 有界等待子进程退出，必须在放锁之后调用（与 Cancel/Release 同一规约）。
+			delete(p.all, s)
+			p.mu.Unlock()
+			s.close()
+			continue
+		}
+		s.setState(sessBusy)
+		p.mu.Unlock()
+		return s
+	}
 }
 
 func (p *Pool) track(s *Session) *Session {
@@ -134,23 +206,24 @@ func (p *Pool) track(s *Session) *Session {
 	return s
 }
 
-// AcquireTransfer：传输并发上限 1，超出 FIFO 排队；每个传输独占新建会话。
+// AcquireTransfer：每 host 传输并发上限 1，超出 FIFO 排队；不同 host 可并发；每个传输独占新建会话。
 func (p *Pool) AcquireTransfer(ctx context.Context, host, user string) (*Session, error) {
+	q := p.hostQueue(host)
 	select {
-	case <-p.queue:
+	case <-q:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	s, err := p.dial(host, user)
+	s, err := p.dialWithCtx(ctx, host, user)
 	if err != nil {
-		p.queue <- struct{}{}
+		q <- struct{}{}
 		return nil, err
 	}
 	// 技术审核 S9：拿到额度后 ctx 可能已取消 —— 此时必须归还额度并关掉刚建的
 	// 会话，否则 token 与会话双泄漏，后续传输永久阻塞。
 	if cerr := ctx.Err(); cerr != nil {
 		s.close()
-		p.queue <- struct{}{}
+		q <- struct{}{}
 		return nil, cerr
 	}
 	s.markTransfer()
@@ -181,32 +254,13 @@ func (p *Pool) markSessionConnected(s *Session) {
 // 会拿到死会话、报与用户操作无关的伪失败。
 // 注意：调用方一律传 context.Background()，不要传 nil（Probe 会对 ctx 做 WithTimeout）。
 func (p *Pool) AcquireList(ctx context.Context, host, user string) (*Session, error) {
-	key := host + "\x00" + user
-	for {
-		p.mu.Lock()
-		lst := p.idle[key]
-		if len(lst) == 0 {
-			p.mu.Unlock()
-			break
-		}
-		s := lst[len(lst)-1]
-		p.idle[key] = lst[:len(lst)-1]
-		if len(p.idle[key]) == 0 {
-			delete(p.idle, key)
-		}
-		if s.Closed() {
-			// 已关闭（典型成因：Cancel 在 Release 入 idle 之后才 close）：绝不交出。
-			// close 有界等待子进程退出，必须在放锁之后调用（与 Cancel/Release 同一规约）。
-			delete(p.all, s)
-			p.mu.Unlock()
-			s.close()
-			continue
-		}
-		s.setState(sessBusy)
-		p.mu.Unlock()
+	if s := p.popIdle(host, user); s != nil {
 		return s, nil
 	}
-	s, err := p.dial(host, user)
+	// List/Probe sessions are returned to pool.idle and outlive the caller's RPC ctx
+	// (e.g. Probe's short timeout with defer cancel()). Binding that ctx to exec.CommandContext
+	// would kill the healthy pooled ssh process right when Probe returns.
+	s, err := p.dialWithCtx(context.Background(), host, user)
 	if err != nil {
 		return nil, err
 	}
@@ -223,30 +277,10 @@ func (p *Pool) AcquireList(ctx context.Context, host, user string) (*Session, er
 //
 // 复用的 idle 会话原本在 all 里，Release(s,false) 会负责从 all 移除并关闭。
 func (p *Pool) AcquireRecover(host, user string) (*Session, error) {
-	key := host + "\x00" + user
-	for {
-		p.mu.Lock()
-		lst := p.idle[key]
-		if len(lst) == 0 {
-			p.mu.Unlock()
-			break
-		}
-		s := lst[len(lst)-1]
-		p.idle[key] = lst[:len(lst)-1]
-		if len(p.idle[key]) == 0 {
-			delete(p.idle, key)
-		}
-		if s.Closed() {
-			delete(p.all, s)
-			p.mu.Unlock()
-			s.close()
-			continue
-		}
-		s.setState(sessBusy)
-		p.mu.Unlock()
+	if s := p.popIdle(host, user); s != nil {
 		return s, nil
 	}
-	s, err := p.dial(host, user)
+	s, err := p.dialWithCtx(context.Background(), host, user)
 	if err != nil {
 		return nil, err
 	}
@@ -260,29 +294,7 @@ func (p *Pool) AcquireRecover(host, user string) (*Session, error) {
 // TakeIdle 从 idle 取出一个可用会话（不新建、不标记连接）。用于退出清理复用已有会话，
 // 避免对不可达主机重新拨号；已关闭的 idle 顺手剔除并关闭。无可用会话返回 nil。
 func (p *Pool) TakeIdle(host, user string) *Session {
-	key := host + "\x00" + user
-	for {
-		p.mu.Lock()
-		lst := p.idle[key]
-		if len(lst) == 0 {
-			p.mu.Unlock()
-			return nil
-		}
-		s := lst[len(lst)-1]
-		p.idle[key] = lst[:len(lst)-1]
-		if len(p.idle[key]) == 0 {
-			delete(p.idle, key)
-		}
-		if s.Closed() {
-			delete(p.all, s)
-			p.mu.Unlock()
-			s.close()
-			continue
-		}
-		s.setState(sessBusy)
-		p.mu.Unlock()
-		return s
-	}
+	return p.popIdle(host, user)
 }
 
 // RemoveIdle 把 s 从 idle 列表里摘掉（若在）。I3(b)：Cancel 在关闭会话之前调用 ——
@@ -317,9 +329,10 @@ func (p *Pool) Release(s *Session, reusable bool) {
 	// 只有传输会话才归还并发额度；列表会话从不占用额度（技术审核 S8）。
 	// C1 修正：标记必须一次性消费（takeTransfer 清零），保证同一会话只归还一次。
 	wasTransfer := s.takeTransfer()
+	host := s.Host
 	defer func() {
 		if wasTransfer {
-			p.refill()
+			p.refill(host)
 		}
 	}()
 	if !reusable || s.Closed() {
@@ -347,10 +360,10 @@ func (p *Pool) Release(s *Session, reusable bool) {
 	}
 }
 
-// refill 归还一个传输并发额度（只由传输会话的 Release 触发；列表会话不占额度）。
-func (p *Pool) refill() {
+// refill 归还一个指定 host 的传输并发额度（只由传输会话的 Release 触发；列表会话不占额度）。
+func (p *Pool) refill(host string) {
 	select {
-	case p.queue <- struct{}{}:
+	case p.hostQueue(host) <- struct{}{}:
 	default:
 	}
 }

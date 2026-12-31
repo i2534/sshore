@@ -1,12 +1,7 @@
 // 右键「复制」的作用集合与文本拼接：纯函数，无 DOM / 无 Vue 依赖，
 // 因此能在无 jsdom 的环境里被真单测（Review Focus #1–#4 就靠它兜底）。
 import { join as localJoin } from './localpath'
-
-// 远程路径一律 POSIX 语义（与 SftpView.vue 的 posixJoin 同义）。
-function posixJoin(base, name) {
-  if (base === '/' || base === '') return '/' + name
-  return base.replace(/\/+$/, '') + '/' + name
-}
+import { posixJoin } from './remotepath'
 
 /**
  * 本次复制要作用的项名列表（按面板显示顺序）。

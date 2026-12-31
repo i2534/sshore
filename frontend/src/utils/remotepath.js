@@ -13,3 +13,17 @@ export function resolveRemoteTarget({ pendingPath, pendingHome, remembered, home
   if (remembered) return { path: remembered, fromMemory: true }
   return { path: home, fromMemory: false }
 }
+
+// Absolute-path helpers (POSIX-style). '/' is the root; going up stops there.
+export function posixJoin(base, name) {
+  if (base === '/' || base === '') return '/' + name
+  return base.replace(/\/+$/, '') + '/' + name
+}
+
+export function posixParentOf(p) {
+  if (!p || p === '/') return '/'
+  const trimmed = p.replace(/\/+$/, '')
+  const idx = trimmed.lastIndexOf('/')
+  if (idx <= 0) return '/'
+  return trimmed.slice(0, idx)
+}

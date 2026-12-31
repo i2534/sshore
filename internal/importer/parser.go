@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"sshore/internal/config"
-	"sshore/internal/forward"
+	"sshore/internal/sshconn"
 )
 
 // Parse tokenizes a pasted `ssh -L/-R/-D ...` command into tunnel rules.
@@ -67,7 +67,7 @@ func Parse(command string) ([]config.Tunnel, error) {
 		hostUser = host[:idx]
 		host = host[idx+1:]
 	}
-	if !forward.ValidateHost(host) {
+	if !sshconn.ValidateHost(host) {
 		return nil, fmt.Errorf("invalid host %q", host)
 	}
 	return buildTunnels(argv, host, hostUser)

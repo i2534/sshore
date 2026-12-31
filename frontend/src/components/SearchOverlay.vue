@@ -16,6 +16,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'open-hit', 'failed'])
 
 const pattern = ref('')
+const patternInput = ref(null)
 const running = ref(false)
 const hits = ref([])
 const scanned = ref(0)
@@ -87,7 +88,7 @@ function cancel() {
 watch(() => props.visible, (v) => {
   if (v) {
     // 聚焦输入框：模态框现在**只能**靠显式按钮关闭（设计 §5），聚焦只为让用户直接输入。
-    nextTick(() => { const el = document.querySelector('.search-overlay input'); if (el) el.focus() })
+    nextTick(() => { if (patternInput.value) patternInput.value.focus() })
     pattern.value = ''
     hits.value = []
     scanned.value = 0
@@ -98,6 +99,7 @@ watch(() => props.visible, (v) => {
     // 打开即提示「先输入」；这里不再自动发起搜索 —— 空模式全量搜索正是「列表太长」的根因
     hint.value = EMPTY_PATTERN_HINT
     running.value = false // 不自动搜索了，运行态必须是干净的（防将来重入留下 stale 的"搜索中…"）
+    if (offProgress) { offProgress(); offProgress = null }
     offProgress = EventsOn('sftp:search-progress', (p) => { if (p && p.id === 's' + seq) scanned.value = p.scanned })
   } else {
     // 关闭即取消：否则远端 BFS 会继续空跑（spec §8.2）。
@@ -124,7 +126,7 @@ onUnmounted(() => {
         <button @click="emit('close')">关闭</button>
       </div>
       <div class="bar">
-        <input v-model="pattern" placeholder="名称匹配（支持 * ?）" @keydown.enter.stop="run" />
+        <input ref="patternInput" v-model="pattern" placeholder="名称匹配（支持 * ?）" @keydown.enter.stop="run" />
         <button @click="run">搜索</button>
       </div>
       <p v-if="errorText" class="err">{{ errorText }}</p>

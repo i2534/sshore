@@ -1,9 +1,9 @@
 <script setup>
-import { ref, onActivated, onDeactivated, onUnmounted } from 'vue'
+import { ref, computed, onActivated, onDeactivated, onUnmounted } from 'vue'
 import {
   ListSyncRules, CreateSyncRule, UpdateSyncRule, DeleteSyncRule,
   SyncRuleStates, SyncRuleStats, SyncRuleConflicts, ResolveSyncConflict,
-  ConfirmSyncRuleDeletes, ListHosts, PickLocalDir,
+  ConfirmSyncRuleDeletes, PickLocalDir,
 } from '../../wailsjs/go/main/App'
 import SyncCard from '../components/SyncCard.vue'
 import SyncConflictsDialog from '../components/SyncConflictsDialog.vue'
@@ -11,6 +11,8 @@ import LogPanel from '../components/LogPanel.vue'
 import AppDialog from '../components/AppDialog.vue'
 import { useLogStore } from '../stores/logs'
 import { useSettingsStore } from '../stores/settings'
+import { useHostsStore } from '../stores/hosts'
+import { useConfirmDialog } from '../composables/useConfirmDialog'
 import {
   newSyncRuleForm, syncRuleToForm, formToSyncRule, validateSyncRuleForm,
   statsOf, ruleLabel,
@@ -23,26 +25,16 @@ import {
 const SOURCE_TYPES = ['sync', 'system']
 
 const rules = ref([])
-const hosts = ref([])
 const states = ref({})
 const stats = ref({})
 const loadError = ref('')
 const opError = ref('')
 const logStore = useLogStore()
 const settingsStore = useSettingsStore()
+const hostsStore = useHostsStore()
+const hosts = computed(() => hostsStore.hosts)
 
-const dialog = ref({ visible: false, title: '', message: '' })
-let dialogResolve = null
-function openConfirm(title, message) {
-  // 旧对话框未结算就再次打开时，先按取消结算旧 Promise，防止覆盖 resolver 造成悬挂。
-  if (dialogResolve) { const prev = dialogResolve; dialogResolve = null; prev(null) }
-  return new Promise((resolve) => {
-    dialog.value = { visible: true, title, message }
-    dialogResolve = resolve
-  })
-}
-function onDialogOk() { dialog.value.visible = false; if (dialogResolve) { dialogResolve(true); dialogResolve = null } }
-function onDialogCancel() { dialog.value.visible = false; if (dialogResolve) { dialogResolve(null); dialogResolve = null } }
+const { dialog, openConfirm, onDialogOk, onDialogCancel } = useConfirmDialog()
 
 const showForm = ref(false)
 const editingId = ref(null)
@@ -72,7 +64,7 @@ async function refresh() {
 }
 
 async function loadHosts() {
-  try { hosts.value = (await ListHosts()) || [] } catch (e) { loadError.value = String(e) }
+  try { await hostsStore.load() } catch (e) { loadError.value = String(e) }
 }
 
 function openCreate() {
@@ -320,7 +312,7 @@ onUnmounted(() => { active = false; unsubscribe() })
     <div class="panel ui-panel">
       <!-- S9：把规则传给 LogPanel，它的逐步 chips 才能显示规则名而不是 32 位 id；
            LogPanel 内部用 name || host 作 chip 文案。 -->
-      <LogPanel :tunnels="rules" :source-types="SOURCE_TYPES" scope="sync" />
+      <LogPanel :rules="rules" :source-types="SOURCE_TYPES" scope="sync" />
     </div>
 
     <SyncConflictsDialog :visible="conflictsVisible" :conflicts="conflicts"

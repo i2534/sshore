@@ -33,6 +33,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useUpdateStore } from "../stores/update";
 import { useSettingsStore } from "../stores/settings";
 import { stateLabel, statusMessage, actions, progressPercent, progressText } from "../utils/update";
+import AppDialog from "./AppDialog.vue";
 
 const update = useUpdateStore();
 const settings = useSettingsStore();
@@ -144,8 +145,16 @@ async function clearSkip() {
   try { await settings.load(); } catch (e) { commitError.value = e && e.message ? String(e.message) : String(e); }
 }
 onUnmounted(() => { if (commitSource.cancel) commitSource.cancel(); });
+const confirmApplyOpen = ref(false);
 async function applyNow() {
-  if (customSource.value && !globalThis.confirm("更新源为自定义地址，确认继续？")) return;
+  if (customSource.value) {
+    confirmApplyOpen.value = true;
+    return;
+  }
+  await run(() => update.apply());
+}
+async function confirmApply() {
+  confirmApplyOpen.value = false;
   await run(() => update.apply());
 }
 </script>
@@ -212,6 +221,14 @@ async function applyNow() {
     <p v-if="settings.updateSkippedVersion" class="meta">已跳过版本：{{ settings.updateSkippedVersion }}（只读）</p>
     <p v-if="httpsHint" class="warn">非本机地址必须使用 https。</p>
     <p v-if="commitError" class="warn">保存失败：{{ commitError }}</p>
+    <AppDialog
+      :visible="confirmApplyOpen"
+      mode="confirm"
+      title="确认升级"
+      message="更新源为自定义地址，确认继续重启并升级？"
+      @ok="confirmApply"
+      @cancel="confirmApplyOpen = false"
+    />
   </section>
 </template>
 

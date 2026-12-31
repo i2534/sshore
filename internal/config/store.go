@@ -4,14 +4,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"sshore/internal/fsutil"
 )
 
 type AppSettings struct {
@@ -275,8 +276,6 @@ func (c *AppConfig) normalize() {
 	}
 }
 
-var tmpSeq int64
-
 // DefaultAppConfig returns a fresh config with safe defaults.
 func DefaultAppConfig() *AppConfig {
 	c := &AppConfig{
@@ -353,52 +352,9 @@ func MigrateLegacyRecents(cfg *AppConfig) bool {
 // M11: 原子写——先写 <path>.tmp-<pid> 再 rename 覆盖，读者任何时刻只能看到
 // 完整的旧文件或完整的新文件，并发保存不会撕裂目标文件。
 func SaveConfig(path string, cfg *AppConfig) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	// 同一进程内多个 goroutine 共享 PID，需要序列号保证 tmp 名唯一
-	tmp := fmt.Sprintf("%s.tmp-%d-%d", path, os.Getpid(), atomic.AddInt64(&tmpSeq, 1))
-	if err := writeConfigFile(tmp, cfg); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := renameWithRetry(tmp, path); err != nil {
-		_ = os.Remove(tmp) // rename 失败也不遗留临时文件
-		return err
-	}
-	return nil
-}
-
-// renameWithRetry 在 Windows 上有必要：目标文件若正被其他句柄打开（杀毒/索引器/
-// 并发读者），MoveFileEx 会返回共享冲突（Access is denied）。这类冲突通常是瞬时的，
-// 短暂重试即可成功；超过次数仍失败才如实返回错误。Unix 上 rename 极少瞬时失败，
-// 重试无副作用。
-func renameWithRetry(oldpath, newpath string) error {
-	var err error
-	for i := 0; i < 20; i++ {
-		if err = os.Rename(oldpath, newpath); err == nil {
-			return nil
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	return err
-}
-
-// writeConfigFile encodes cfg as TOML into a fresh file at path with mode 0600.
-func writeConfigFile(path string, cfg *AppConfig) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	if err := toml.NewEncoder(f).Encode(cfg); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
+	return fsutil.WriteFileAtomic(path, 0o600, func(w io.Writer) error {
+		return toml.NewEncoder(w).Encode(cfg)
+	})
 }
 
 // DefaultConfigPath returns the per-OS config path.
@@ -471,19 +427,7 @@ func LoadPresets(path string) ([]Preset, error) {
 // SavePresets 以 0600 原子写入预设文件（先写 <path>.tmp-<pid>-<seq> 再 rename，与 SaveConfig
 // 同一套原语）。**只在"首次生成"时被调用**，之后应用不再改写这个文件。
 func SavePresets(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.tmp-%d-%d", path, os.Getpid(), atomic.AddInt64(&tmpSeq, 1))
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := renameWithRetry(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return fsutil.WriteBytesAtomic(path, data, 0o600)
 }
 
 const presetsHeader = "# SSHore 位置预设（「📍位置」下拉里的「预设」组 = 本文件的全部内容）\n" +

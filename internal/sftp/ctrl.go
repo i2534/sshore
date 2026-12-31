@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"sshore/internal/forward"
+	"sshore/internal/event"
 	"sshore/internal/osutil"
 )
 
@@ -15,7 +15,7 @@ type Ctrl struct {
 	batch      *BatchBackend
 	goBackend  *GoBackend // 懒构造：backend() 按 resolveTransport 分派后缓存
 	sel        TransportSelector
-	emit       forward.EmitFunc
+	emit       event.EmitFunc
 	journalDir string
 	forced     Backend // 仅供测试注入：backend() 优先返回它
 
@@ -35,12 +35,12 @@ type Ctrl struct {
 // NewCtrl 保持 spec D3 的两参签名（env + 内置默认），既有调用点无需改动。
 // 评审 M1：这里也必须填充 emit —— backend() 懒构造 GoBackend 时会把它传下去，
 // 留空会让 GoBackend 的日志静默丢失。
-func NewCtrl(r osutil.Runner, emit forward.EmitFunc) *Ctrl {
+func NewCtrl(r osutil.Runner, emit event.EmitFunc) *Ctrl {
 	return &Ctrl{batch: NewBatchBackend(r, emit), emit: emit}
 }
 
 // NewCtrlWith 由 app.go 注入懒解析选择器（spec D3）。
-func NewCtrlWith(r osutil.Runner, emit forward.EmitFunc, sel TransportSelector) *Ctrl {
+func NewCtrlWith(r osutil.Runner, emit event.EmitFunc, sel TransportSelector) *Ctrl {
 	c := NewCtrl(r, emit)
 	c.sel = sel
 	return c
@@ -293,7 +293,7 @@ func (c *Ctrl) backend() Backend {
 	// emit 在**解锁后**做，且只有本次真正构造的那个 goroutine 发一次：避免持锁回调
 	// （emit 可能耗时或重入）造成锁序/死锁风险。
 	if constructed && c.emit != nil {
-		c.emit(forward.Event{
+		c.emit(event.Event{
 			SourceType: "sftp",
 			TS:         time.Now().Format(time.RFC3339),
 			Level:      "info",

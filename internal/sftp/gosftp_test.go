@@ -135,7 +135,7 @@ func TestNewGoBackendWiresPoolAndDeclaredFields(t *testing.T) {
 	if g.pool == nil {
 		t.Fatal("NewGoBackend 必须建池")
 	}
-	if g.pool.dial == nil {
+	if g.pool.dial == nil && g.pool.dialCtx == nil {
 		t.Fatal("池必须接上 GoBackend.dial")
 	}
 	if g.sel == nil || g.sel() != "gosftp" {
@@ -188,10 +188,10 @@ func TestGoBackendMapsWritableAfterConstruction(t *testing.T) {
 		g.inflight["id"] = "key"
 		g.inflightMu.Unlock()
 		g.partsMu.Lock()
-		g.knownParts["id"] = [4]string{"h", "u", "/l", "/r"}
+		g.knownParts["id"] = partRecord{host: "h", user: "u", local: "/l", remote: "/r"}
 		g.partsMu.Unlock()
 	}()
-	if len(g.reg) != 1 || g.inflight["id"] != "key" || g.knownParts["id"] != [4]string{"h", "u", "/l", "/r"} {
+	if len(g.reg) != 1 || g.inflight["id"] != "key" || g.knownParts["id"] != (partRecord{host: "h", user: "u", local: "/l", remote: "/r"}) {
 		t.Fatalf("写入后读数不对: reg=%v inflight=%v knownParts=%v", g.reg, g.inflight, g.knownParts)
 	}
 }
@@ -1225,8 +1225,8 @@ func TestCloseAllGraceInterruptsQueuedTransfer(t *testing.T) {
 	writeRemote(t, root, "a.bin", []byte("x"))
 	g := backendForTestServer(t, root)
 	g.closeGrace = 150 * time.Millisecond
-	// 占住唯一传输额度：第二个传输必然在 AcquireTransfer 里无界排队。
-	<-g.pool.queue
+	// 占住 host "h" 的唯一传输额度：第二个传输必然在 AcquireTransfer 里无界排队。
+	<-g.pool.hostQueue("h")
 
 	local := filepath.Join(t.TempDir(), "a.bin")
 	queuedDone := make(chan error, 1)

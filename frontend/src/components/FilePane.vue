@@ -4,6 +4,7 @@ import { positionGroups } from '../utils/positions'
 import { isImeCommit } from '../utils/pathbar'
 import { selectionLabel, filterClearVisible, EMPTY_FILTER_HINT } from '../utils/panefooter'
 import { nextSort } from '../utils/sort'
+import { fmtSize as formatSize } from '../utils/format'
 
 const props = defineProps({
   title: String,
@@ -18,8 +19,6 @@ const props = defineProps({
   actions: { type: Array, default: () => [] },
   hiddenSelected: { type: Number, default: 0 },
   // P2：面板头的位置下拉/收藏/深搜入口。位置数据由父组件按面板+主机过滤后传入。
-  pane: { type: String, default: 'remote' },
-  host: { type: String, default: '' },
   bookmarks: { type: Array, default: () => [] },
   recents: { type: Array, default: () => [] },
   bookmarked: { type: Boolean, default: false },
@@ -215,12 +214,7 @@ function arrow(key) {
 }
 
 function fmtSize(bytes) {
-  if (bytes == null || bytes === 0 || bytes === '') return '—'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let i = 0
-  let v = Number(bytes)
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
-  return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + ' ' + units[i]
+  return formatSize(bytes, '—')
 }
 </script>
 

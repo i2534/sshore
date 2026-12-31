@@ -4,10 +4,12 @@
 // 通过 sfcHarness 最小挂载真实执行 openConflicts，断言最终 conflicts 属于最后打开的规则。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { runSetup } from './sfcHarness'
 import { useLogStore } from '../stores/logs'
 import { useSettingsStore } from '../stores/settings'
+import { useHostsStore } from '../stores/hosts'
+import { useConfirmDialog } from '../composables/useConfirmDialog'
 import {
   newSyncRuleForm, syncRuleToForm, formToSyncRule, validateSyncRuleForm,
   statsOf, ruleLabel, canMirrorDelete, mirrorDeleteHint, shouldRefresh,
@@ -47,12 +49,12 @@ describe('SyncView 冲突对话框乱序响应（V5）', () => {
     })
     const hooks = { activated: [], deactivated: [], unmounted: [] }
     const { openConflicts, conflicts, conflictsFor } = runSetup(new URL('./SyncView.vue', import.meta.url), {
-      ref,
+      ref, computed,
       onActivated: (fn) => hooks.activated.push(fn),
       onDeactivated: (fn) => hooks.deactivated.push(fn),
       onUnmounted: (fn) => hooks.unmounted.push(fn),
       ...App,
-      useLogStore, useSettingsStore,
+      useLogStore, useSettingsStore, useHostsStore, useConfirmDialog,
       newSyncRuleForm, syncRuleToForm, formToSyncRule, validateSyncRuleForm,
       statsOf, ruleLabel, canMirrorDelete, mirrorDeleteHint, shouldRefresh,
       dialogErrorText, shouldSubscribe,
@@ -77,12 +79,12 @@ describe('SyncView 冲突对话框乱序响应（V5）', () => {
 function mountSync(expose) {
   const hooks = { activated: [], deactivated: [], unmounted: [] }
   return runSetup(new URL('./SyncView.vue', import.meta.url), {
-    ref,
+    ref, computed,
     onActivated: (fn) => hooks.activated.push(fn),
     onDeactivated: (fn) => hooks.deactivated.push(fn),
     onUnmounted: (fn) => hooks.unmounted.push(fn),
     ...App,
-    useLogStore, useSettingsStore,
+    useLogStore, useSettingsStore, useHostsStore, useConfirmDialog,
     newSyncRuleForm, syncRuleToForm, formToSyncRule, validateSyncRuleForm,
     statsOf, ruleLabel, canMirrorDelete, mirrorDeleteHint, shouldRefresh,
     dialogErrorText, shouldSubscribe,

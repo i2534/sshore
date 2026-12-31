@@ -2,11 +2,11 @@ package sync
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
-	"time"
+
+	"sshore/internal/fsutil"
 )
 
 // Fingerprint 决定状态文件是否仍然适用于当前规则。
@@ -202,28 +202,5 @@ func (s *StateStore) Flush() error {
 	if s.afterSnapshot != nil {
 		s.afterSnapshot()
 	}
-	tmp := fmt.Sprintf("%s.tmp-%d-%d", s.path, os.Getpid(), time.Now().UnixNano())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(body); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return fsutil.WriteBytesAtomic(s.path, body, 0o600)
 }

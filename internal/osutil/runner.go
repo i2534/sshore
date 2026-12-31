@@ -265,6 +265,11 @@ func (p *Process) Kill() error {
 	return p.cmd.Process.Kill()
 }
 
+// Done returns a channel closed when the process exits (with its Outcome).
+func (p *Process) Done() <-chan Outcome {
+	return p.done
+}
+
 // Wait blocks until the process exits and returns its Outcome.
 func (p *Process) Wait() Outcome {
 	out, ok := <-p.done
@@ -303,8 +308,15 @@ const pipedStderrKeep = 16 * 1024
 // StartPipes 起一个长驻子进程并交出三路裸管道。
 // stderr 必须由本原语自己 drain —— 调用方不读也不会把 64KB 管道写满而假死。
 func StartPipes(name string, args ...string) (*PipedProcess, error) {
-	cmd := exec.Command(resolveExecName(name), args...)
+	return StartPipesContext(context.Background(), name, args...)
+}
+
+// StartPipesContext 与 StartPipes 相同，但将 ctx 绑定到子进程生命周期（exec.CommandContext）。
+// ctx 取消时会终止子进程，避免拨号/连接阶段无法被打断。
+func StartPipesContext(ctx context.Context, name string, args ...string) (*PipedProcess, error) {
+	cmd := exec.CommandContext(ctx, resolveExecName(name), args...)
 	procAttrHideConsole(cmd)
+	cmd.WaitDelay = streamWaitDelay
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

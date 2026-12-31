@@ -136,3 +136,30 @@ func TestGoBackendRenameDirectoryOverwriteGuard(t *testing.T) {
 		t.Fatalf("目录改名后旧路径应消失: %v", err)
 	}
 }
+
+// P0.1: Rename 在 Lstat 遇到底层传输错误时，必须将死会话从池中丢弃（reusable=false），
+// 不得归还到 idle。
+func TestGoBackendRenameDiscardsDeadSessionOnLstatTransportError(t *testing.T) {
+	root := t.TempDir()
+	g := backendForTestServer(t, root)
+	writeRemote(t, root, "a.txt", []byte("A"))
+
+	// 先建立一个真实会话并确认其可用性；随后直接关闭底层 Conn，使 Lstat 返回连接已断开错误
+	// （但 Session.Closed() 仍为 false，模拟运行中突发断线）。
+	s, err := g.pool.AcquireList(context.Background(), "h", "")
+	if err != nil {
+		t.Fatalf("AcquireList: %v", err)
+	}
+	_ = s.Conn.Close()
+	g.pool.Release(s, true)
+
+	if err := g.Rename("h", "", "a.txt", "b.txt"); err == nil {
+		t.Fatal("已断线会话上 Rename 必须失败")
+	}
+	g.pool.mu.Lock()
+	idle := len(g.pool.idle)
+	g.pool.mu.Unlock()
+	if idle != 0 {
+		t.Fatalf("Lstat 传输错误后不得将死会话归还 idle，got idle=%d", idle)
+	}
+}

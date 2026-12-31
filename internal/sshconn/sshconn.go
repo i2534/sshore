@@ -70,21 +70,25 @@ func validateControlDir(dir string) error {
 
 // ControlDir 按用户隔离：优先 XDG_RUNTIME_DIR（不可用/不可写时回退 TempDir）。
 func ControlDir() string {
-	for _, dir := range controlDirCandidates() {
-		if validateControlDir(dir) == nil {
-			return dir
-		}
+	dir, err := ensureControlDir()
+	if err == nil {
+		return dir
 	}
-	return controlDirCandidates()[len(controlDirCandidates())-1]
+	cands := controlDirCandidates()
+	return cands[len(cands)-1]
 }
 
-// ensureControlDir 严格校验 ControlDir 的可用性（EnsureMaster 用）。
+// ensureControlDir 严格校验并返回首个可用的 ControlDir（EnsureMaster 用）。
 func ensureControlDir() (string, error) {
-	dir := ControlDir()
-	if err := validateControlDir(dir); err != nil {
-		return "", err
+	var lastErr error
+	for _, dir := range controlDirCandidates() {
+		if err := validateControlDir(dir); err == nil {
+			return dir, nil
+		} else {
+			lastErr = err
+		}
 	}
-	return dir, nil
+	return "", lastErr
 }
 
 // ControlPath 的 key 必须包含 user：同一 host 上不同 user 的规则若共用
@@ -92,7 +96,6 @@ func ensureControlDir() (string, error) {
 // H8：socket 名用定长 cm-<sha256 前 16 位 hex>.sock，彻底消除 OpenSSH % 令牌
 // 展开与 AF_UNIX sun_path 长度溢出；best-effort 建目录（EnsureMaster 严格校验）。
 func ControlPath(host, user string) string {
-	_, _ = ensureControlDir()
 	sum := sha256.Sum256([]byte(host + "\x00" + user))
 	return filepath.Join(ControlDir(), "cm-"+hex.EncodeToString(sum[:])[:16]+".sock")
 }

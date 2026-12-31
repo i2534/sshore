@@ -440,6 +440,7 @@ func (b *blockingListMany) list(host, user string, paths []string) (map[string][
 func TestStopWaitsForLoopExit(t *testing.T) {
 	local := t.TempDir()
 	rule := dirRule(local)
+	rule.PollIntervalS = 1
 	lm := &blockingListMany{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
 	c := NewCtrl(Deps{
 		ListMany: lm.list, Transfer: &fakeXfer{remote: map[string]string{}},

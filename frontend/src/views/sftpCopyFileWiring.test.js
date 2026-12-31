@@ -1,114 +1,109 @@
-// 「复制 → 文件」（本地直写 / 远程先下载后入剪贴板）的接线不变量（Task 7）。
-// 仓库无 jsdom：跨进程绑定与传输队列都派发不出来，这一层只能读源码钉形状；
-// 但所有"必须写对否则静默失败"的点（空目标免冲突框、取消不写、只写成功项、
-// 临时目录用本地路径拼接）都在断言里。
-import { describe, it, expect } from 'vitest'
-import { readFileSync } from 'node:fs'
+// 「复制 → 文件」的行为测试（迁移自原源码正则接线测试）：
+// 直接执行 useSftpOperations().copyFilesAsObjects 验证本地直写、远程临时目录下载、
+// 取消不写剪贴板、只写完成项、部分失败记录 error 等核心契约。
+import { describe, it, expect, vi } from 'vitest'
+import { ref } from 'vue'
+import { useSftpOperations } from '../composables/useSftpOperations'
+import * as sel from '../utils/selection'
 
-const src = readFileSync(new URL('./SftpView.vue', import.meta.url), 'utf8')
-
-// 花括号配对切片：非贪婪的 `\{([\s\S]*?)\n\}` 会在函数体内第一个行首 `}` 处提前截断
-// （copyFilesAsObjects 里 `if (pane === 'local') { … }` 就会命中），导致断言看到半个函数体。
-function sliceBlock(text, anchor) {
-  const start = text.indexOf(anchor)
-  if (start < 0) return ''
-  let depth = 0
-  for (let i = text.indexOf('{', start); i < text.length; i++) {
-    if (text[i] === '{') depth++
-    else if (text[i] === '}') { depth--; if (depth === 0) return text.slice(start, i + 1) }
+function makeOpsHarness(overrides = {}) {
+  const host = ref(overrides.host ?? 'h1')
+  const connected = ref(overrides.connected ?? true)
+  const localPath = ref(overrides.localPath ?? '/local')
+  const remotePath = ref(overrides.remotePath ?? '/remote')
+  const visibleRemoteItems = ref(overrides.visibleRemoteItems ?? [{ name: 'a.txt', isDir: false }])
+  const menu = ref({ visible: true, pane: overrides.pane ?? 'remote', item: null })
+  const transfers = ref([])
+  const err = vi.fn(async () => {})
+  const info = vi.fn(async () => {})
+  const runBatch = overrides.runBatch ?? vi.fn(async () => ({ ok: 1, skipped: 0, failed: 0, cancelled: false, results: [{ name: 'a.txt', status: '完成' }] }))
+  const bindings = {
+    CopyFilesToClipboard: vi.fn(async () => {}),
+    ClipboardTempDir: vi.fn(async () => '/tmp/sshore-clip'),
+    DeleteLocal: vi.fn(async () => {}),
+    SftpRemoveRecursive: vi.fn(async () => {}),
+    RenameLocal: vi.fn(async () => {}),
+    SftpRename: vi.fn(async () => {}),
+    MkdirLocal: vi.fn(async () => {}),
+    SftpMkdir: vi.fn(async () => {}),
+    PickLocalFile: vi.fn(async () => ''),
+    StatLocal: vi.fn(async () => 0),
+    ...overrides.bindings,
   }
-  return ''
+  const ops = useSftpOperations({
+    host, connected, localPath, remotePath, visibleRemoteItems, menu, transfers,
+    itemsFor: () => [], visibleFor: () => [], selectionFor: () => sel.createSelection(),
+    hiddenSelectedCount: () => 0,
+    openConfirm: vi.fn(async () => true),
+    openPrompt: vi.fn(async () => ''),
+    closeMenu: vi.fn(),
+    loadLocal: vi.fn(async () => {}),
+    loadRemote: vi.fn(async () => {}),
+    runBatch,
+    dispatchTransfer: vi.fn(async () => {}),
+    remoteOpFailed: vi.fn(async () => {}),
+    sel, err, info, bindings,
+  })
+  return { ops, err, info, runBatch, bindings, menu, connected }
 }
 
-const fnBody = () => sliceBlock(src, 'async function copyFilesAsObjects(pane, names)')
-const doActionBody = () => sliceBlock(src, 'async function doAction(name)')
-
-describe('SftpView 复制「文件」接线', () => {
-  it('本地面板：直接拼绝对路径写剪贴板', () => {
-    const body = fnBody()
-    expect(body).toContain('localJoin(')
-    expect(body).toContain('CopyFilesToClipboard(')
-    expect(body).toContain('（可直接粘贴到文件管理器）')
+describe('useSftpOperations 复制「文件」行为测试', () => {
+  it('本地面板直接拼绝对路径写入剪贴板', async () => {
+    const h = makeOpsHarness({ localPath: '/docs' })
+    await h.ops.copyFilesAsObjects('local', ['a.txt', 'b.txt'])
+    expect(h.bindings.CopyFilesToClipboard).toHaveBeenCalledWith(['/docs/a.txt', '/docs/b.txt'])
+    expect(h.info).toHaveBeenCalledWith(expect.stringContaining('可直接粘贴到文件管理器'))
   })
 
-  it('远程面板：先建临时目录，再入队下载到它', () => {
-    const body = fnBody()
-    expect(body).toContain('ClipboardTempDir(')
-    expect(body).toContain("direction: 'download'")
-    expect(body).toContain('targetDir: tmp')
-    expect(body.indexOf('ClipboardTempDir('), '必须先建目录再派发下载').toBeLessThan(body.indexOf('runBatch('))
+  it('远程面板先建临时目录再调用 runBatch（空目标、不改选中集），仅写入完成项', async () => {
+    const runBatch = vi.fn(async () => ({
+      ok: 1, skipped: 0, failed: 1, cancelled: false,
+      results: [{ name: 'ok.txt', status: '完成' }, { name: 'bad.txt', status: '失败' }],
+    }))
+    const h = makeOpsHarness({ runBatch })
+    await h.ops.copyFilesAsObjects('remote', ['ok.txt', 'bad.txt'])
+    expect(runBatch).toHaveBeenCalledWith(expect.objectContaining({
+      direction: 'download',
+      targetDir: '/tmp/sshore-clip',
+      existingNames: [],
+      hiddenSelected: 0,
+      keepSelection: true,
+    }))
+    expect(h.bindings.CopyFilesToClipboard).toHaveBeenCalledWith(['/tmp/sshore-clip/ok.txt'])
+    expect(h.err).toHaveBeenCalledWith(expect.stringContaining('1 项复制失败'))
   })
 
-  it('免冲突框：传显式空目标（runBatch 的 existing 取自用户本地目录，会误判冲突）', () => {
-    const body = fnBody()
-    expect(body).toContain('existingNames: []')
-    expect(body).toContain('hiddenSelected: 0')
+  it('中途取消或冲突框返回 null 时绝不写剪贴板', async () => {
+    const hNull = makeOpsHarness({ runBatch: vi.fn(async () => null) })
+    await hNull.ops.copyFilesAsObjects('remote', ['a.txt'])
+    expect(hNull.bindings.CopyFilesToClipboard).not.toHaveBeenCalled()
+    expect(hNull.err).toHaveBeenCalledWith('复制已取消，未写入剪贴板')
+
+    const hCancel = makeOpsHarness({
+      runBatch: vi.fn(async () => ({ ok: 1, failed: 0, cancelled: true, results: [{ name: 'a.txt', status: '完成' }] })),
+    })
+    await hCancel.ops.copyFilesAsObjects('remote', ['a.txt'])
+    expect(hCancel.bindings.CopyFilesToClipboard).not.toHaveBeenCalled()
+    expect(hCancel.err).toHaveBeenCalledWith('复制已取消，未写入剪贴板')
   })
 
-  it('不改变用户选中集：keepSelection: true', () => {
-    expect(fnBody()).toContain('keepSelection: true')
+  it('COPY_ITEMS 在 Linux（clipboardFileSupport=false）时不渲染「文件」，未连接远程时置灰', () => {
+    const h = makeOpsHarness({ pane: 'remote', connected: false })
+    expect(h.ops.COPY_ITEMS.value.map((i) => i.key)).toEqual(['copy-name', 'copy-path'])
+    h.ops.clipboardFileSupport.value = true
+    expect(h.ops.COPY_ITEMS.value).toEqual([
+      { key: 'copy-name', label: '文件名' },
+      { key: 'copy-path', label: '全路径' },
+      { key: 'copy-file', label: '文件', disabled: true },
+    ])
   })
 
-  it('整个函数有 try/catch，绑定抛错不会变成无提示的 unhandled rejection', () => {
-    const body = fnBody()
-    expect(body).toContain('try {')
-    expect(body).toContain('catch')
-    expect(body).toMatch(/catch\s*\(e\)\s*\{\s*err\(e\)/)
-  })
-
-  it('队列返回 null（冲突框被取消）时有兜底', () => {
-    const body = fnBody()
-    expect(body).toContain('if (!s)')
-    expect(body).toContain("await err('复制已取消，未写入剪贴板')")
-  })
-
-  it('中途取消 ⇒ 整批不写剪贴板（判据是整批的 s.cancelled，不是只含已派发项的 results）', () => {
-    const body = fnBody()
-    expect(body, '必须用整批的 s.cancelled 判定').toContain('s.cancelled')
-    expect(body, '不得用 results.some(…「取消」)：被取消的排队项不在 results 里').not.toContain('results.some')
-    const iGuard = body.indexOf('s.cancelled')
-    const iWrite = body.lastIndexOf('CopyFilesToClipboard(')
-    expect(iWrite).toBeGreaterThan(-1)
-    expect(iGuard, '取消守卫必须出现在写剪贴板之前').toBeLessThan(iWrite)
-  })
-
-  it('只把「完成」的项写进剪贴板，并且用本地路径拼接临时目录下的落点', () => {
-    const remote = fnBody().slice(fnBody().indexOf('ClipboardTempDir('))
-    const iFilter = remote.indexOf("status === '完成'")
-    const iWrite = remote.indexOf('CopyFilesToClipboard(')
-    expect(iFilter, '必须先按「完成」过滤').toBeGreaterThan(-1)
-    expect(iWrite).toBeGreaterThan(-1)
-    expect(iFilter, '过滤必须发生在写剪贴板之前').toBeLessThan(iWrite)
-    expect(remote, '临时目录是本地路径 ⇒ 必须用 localJoin').toContain('localJoin(tmp')
-    expect(remote, '不得用 posixJoin 拼临时目录').not.toContain('posixJoin(tmp')
-  })
-
-  it('没有成功项时写 error 并直接返回', () => {
-    const body = fnBody()
-    expect(body).toContain('paths.length')
-    expect(body).toContain('复制失败：没有成功的项')
-  })
-
-  it('部分失败仍写剪贴板，但额外记一条 error', () => {
-    const body = fnBody()
-    expect(body).toContain('s.failed > 0')
-    expect(body).toMatch(/s\.failed > 0\)\s*await err\(/)
-  })
-
-  it('doAction 里有 copy-file 分派，且在 sel.single 之前', () => {
-    const body = doActionBody()
-    const i = body.indexOf("'copy-file'")
-    expect(i).toBeGreaterThan(-1)
-    expect(i).toBeLessThan(body.indexOf('sel.single('))
-    expect(body).toContain('copyFilesAsObjects(')
-  })
-
-  it('runBatch 三处改动到位：新参数有默认值、返回值带 results', () => {
-    expect(src).toMatch(/async function runBatch\(\{[\s\S]{0,220}hiddenSelected[\s\S]{0,80}keepSelection = false[\s\S]{0,40}existingNames/)
-    expect(src).toContain('hiddenSelected ?? hiddenSelectedCount(')
-    expect(src).toContain('existingNames ?? (targetItems || []).map(')
-    expect(src).toContain('if (!keepSelection) sel.remove(sourceSelection, doneNames)')
-    expect(src).toContain('return { ...s, results, cancelled: hasCancelled(batch) }')
-    expect(src).toMatch(/hasCancelled[\s\S]{0,240}from '\.\.\/utils\/queue'/)
+  it('零成功项时写 error 且不写剪贴板', async () => {
+    const h = makeOpsHarness({
+      runBatch: vi.fn(async () => ({ ok: 0, failed: 1, cancelled: false, results: [{ name: 'a.txt', status: '失败' }] })),
+    })
+    await h.ops.copyFilesAsObjects('remote', ['a.txt'])
+    expect(h.bindings.CopyFilesToClipboard).not.toHaveBeenCalled()
+    expect(h.err).toHaveBeenCalledWith(expect.stringContaining('复制失败：没有成功的项'))
   })
 })

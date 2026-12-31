@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode"
 
-	"sshore/internal/forward"
+	"sshore/internal/event"
 	"sshore/internal/localfs"
 	"sshore/internal/osutil"
 	"sshore/internal/sshconn"
@@ -25,13 +25,13 @@ var isWindows = runtime.GOOS == "windows"
 
 type BatchBackend struct {
 	runner osutil.Runner
-	emit   forward.EmitFunc
+	emit   event.EmitFunc
 	active map[string]bool   // hosts marked connected (Windows per-command mode)
 	users  map[string]string // host → 最近一次使用的 user（用于把 user 纳入 socket key）
 	mu     sync.Mutex
 }
 
-func NewBatchBackend(r osutil.Runner, emit forward.EmitFunc) *BatchBackend {
+func NewBatchBackend(r osutil.Runner, emit event.EmitFunc) *BatchBackend {
 	return &BatchBackend{runner: r, emit: emit, active: map[string]bool{}, users: map[string]string{}}
 }
 
@@ -124,7 +124,7 @@ func (c *BatchBackend) CloseAll() {
 // 供前端日志面板展示/按主机过滤。emit 为 nil(测试/未接线)时静默。
 func (c *BatchBackend) logEvent(host, level, msg string) {
 	if c.emit != nil {
-		c.emit(forward.Event{
+		c.emit(event.Event{
 			SourceType: "sftp",
 			SourceID:   host,
 			TS:         time.Now().Format(time.RFC3339),
@@ -193,12 +193,14 @@ func (c *BatchBackend) Disconnect(host string) error {
 	}
 	c.logEvent(host, "info", "sftp disconnect "+host)
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if isWindows {
 		delete(c.active, host)
+		c.mu.Unlock()
 		return nil
 	}
-	return c.disconnectLocked(host, c.users[host])
+	user := c.users[host]
+	c.mu.Unlock()
+	return c.disconnectLocked(host, user)
 }
 
 // disconnectLocked 由调用方传入 user（map 读在锁内完成）；CloseAll 在锁外调用它，

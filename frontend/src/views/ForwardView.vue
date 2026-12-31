@@ -1,32 +1,24 @@
 <script setup>
-import { ref, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
-import { ListTunnels, ListHosts, CreateTunnel, UpdateTunnel, DeleteTunnel, ImportCommand, TunnelStates } from '../../wailsjs/go/main/App'
+import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
+import { ListTunnels, CreateTunnel, UpdateTunnel, DeleteTunnel, ImportCommand, TunnelStates } from '../../wailsjs/go/main/App'
 import RuleCard from '../components/RuleCard.vue'
 import LogPanel from '../components/LogPanel.vue'
 import AppDialog from '../components/AppDialog.vue'
 import { useLogStore } from '../stores/logs'
+import { useHostsStore } from '../stores/hosts'
+import { useConfirmDialog } from '../composables/useConfirmDialog'
 import { modeDesc } from '../utils/forward'
 
 const tunnels = ref([])
-const hosts = ref([])
 const cmd = ref('')
 const loadError = ref('')
 const opError = ref('')
 const logStore = useLogStore()
+const hostsStore = useHostsStore()
+const hosts = computed(() => hostsStore.hosts)
 const states = ref({})
 
-const dialog = ref({ visible: false, mode: 'confirm', title: '', message: '', initial: '' })
-let dialogResolve = null
-function openConfirm(title, message) {
-  // 旧对话框未结算就再次打开时，先按取消结算旧 Promise，防止覆盖 resolver 造成悬挂。
-  if (dialogResolve) { const prev = dialogResolve; dialogResolve = null; prev(null) }
-  return new Promise((resolve) => {
-    dialog.value = { visible: true, mode: 'confirm', title, message, initial: '' }
-    dialogResolve = resolve
-  })
-}
-function onDialogOk() { dialog.value.visible = false; if (dialogResolve) { dialogResolve(true); dialogResolve = null } }
-function onDialogCancel() { dialog.value.visible = false; if (dialogResolve) { dialogResolve(null); dialogResolve = null } }
+const { dialog, openConfirm, onDialogOk, onDialogCancel } = useConfirmDialog()
 
 const showForm = ref(false)
 const editingId = ref(null)
@@ -56,7 +48,7 @@ async function refresh() {
   } catch (e) { loadError.value = String(e) }
 }
 async function loadHosts() {
-  try { hosts.value = (await ListHosts()) || [] } catch (e) { loadError.value = String(e) }
+  try { await hostsStore.load() } catch (e) { loadError.value = String(e) }
 }
 async function doImport() {
   opError.value = ''

@@ -8,6 +8,8 @@ const props = defineProps({
   // 可选:隧道规则列表(forward 视图传入)。有值时显示"按规则过滤"chips,
   // 每个规则可单独切换到只看它自己的日志;SFTP 视图不传则仅保留手动过滤。
   tunnels: { type: Array, default: () => [] },
+  // 语义化别名（sync 视图传入 rules，兼容既有 tunnels 调用方）。
+  rules: { type: Array, default: () => [] },
   // 可选:只显示这些 source_type 的事件(如 ['tunnel'] / ['sftp']);
   // 空数组 = 不过滤(全部类型)。无 source_type 的事件(视图本地错误)
   // 始终显示。
@@ -24,8 +26,10 @@ const linesEl = ref(null)
 // 用户是否停留在底部附近:是→新日志自动滚动;向上翻阅历史时不打扰。
 const stick = ref(true)
 
+const sourceItems = computed(() => (props.rules.length ? props.rules : props.tunnels))
+
 const chips = computed(() =>
-  props.tunnels.map(t => ({ id: t.id, label: t.name || t.host })).filter(c => c.label))
+  sourceItems.value.map(t => ({ id: t.id, label: t.name || t.host })).filter(c => c.label))
 
 // 当前 scope 的过滤条件；无 scope 时退回 store 的 legacy 字段（兼容旧调用）。
 const filter = computed(() => ({
@@ -33,13 +37,13 @@ const filter = computed(() => ({
   level: logStore.levelFor(props.scope),
 }))
 // 规则/隧道元信息：id → { name, host }，用于按名称/主机匹配与展示。
-const labels = computed(() => sourceLabels(props.tunnels))
+const labels = computed(() => sourceLabels(sourceItems.value))
 
 // 输入框显示：若当前过滤值恰好是某条规则的 id，显示规则名而非 32 位 id。
 const displaySource = computed(() => {
   const s = filter.value.source
   if (!s) return ''
-  const t = props.tunnels.find(t => t.id === s)
+  const t = sourceItems.value.find(t => t.id === s)
   return t ? (t.name || t.host) : s
 })
 

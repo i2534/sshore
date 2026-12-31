@@ -18,10 +18,12 @@ type PollSource struct {
 	after    func(time.Duration) <-chan time.Time
 	log      func(level, msg string)
 
-	mu       sync.Mutex
-	prev     map[string]Meta
-	hasPrev  bool
-	failures int
+	mu          sync.Mutex
+	prev        map[string]Meta
+	hasPrev     bool
+	initSnap    Snapshot
+	hasInitSnap bool
+	failures    int
 
 	ch       chan Event
 	stop     chan struct{}
@@ -31,6 +33,20 @@ type PollSource struct {
 
 // maxPollFailures：连续 5 轮失败即停止轮询，由引擎判定进入 error（spec §6.3）。
 const maxPollFailures = 5
+
+// TakeInitialSnapshot returns and clears the baseline snapshot captured during
+// Start's first round so callers (sync.Ctrl) can align without scanning twice.
+func (p *PollSource) TakeInitialSnapshot() (Snapshot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.hasInitSnap {
+		return Snapshot{}, false
+	}
+	s := p.initSnap
+	p.initSnap = Snapshot{}
+	p.hasInitSnap = false
+	return s, true
+}
 
 // Failures 供引擎在轮询停止后区分"抖动重连"与"连续失败进 error"。
 func (p *PollSource) Failures() int {
@@ -68,6 +84,8 @@ func (p *PollSource) Start(ctx context.Context) (<-chan Event, error) {
 	// 失败阈值路径也要能关掉同一个 stop。
 	p.mu.Lock()
 	p.ch, p.stop, p.doneCh = ch, stop, done
+	p.initSnap = Snapshot{}
+	p.hasInitSnap = false
 	p.stopOnce = sync.Once{} // 支持同一实例重新 Start（重连场景）
 	p.mu.Unlock()
 
@@ -147,6 +165,10 @@ func (p *PollSource) round(ctx context.Context, ch chan Event) {
 	p.failures = 0
 	prev, hasPrev := p.prev, p.hasPrev
 	p.prev, p.hasPrev = snap.Entries, true
+	if !hasPrev && !p.opts.FileRoot {
+		p.initSnap = snap
+		p.hasInitSnap = true
+	}
 	p.mu.Unlock()
 
 	if !hasPrev {

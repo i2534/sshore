@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 
 const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
 const sftp = read('../views/SftpView.vue')
+const sftpTransfers = read('../composables/useSftpTransfers.js')
 const settings = read('./SettingsDialog.vue')
 const search = read('./SearchOverlay.vue')
 const pane = read('./FilePane.vue')
@@ -24,9 +25,9 @@ describe('H12 设置弹窗焦点与快捷键穿透', () => {
 
 describe('H13 askConflict 结算挂起 Promise', () => {
   it('覆写前结算旧 resolve，confirm/cancel 先清 resolve 再调用', () => {
-    expect(sftp).toContain('if (conflict.resolve) { const prev = conflict.resolve; conflict.resolve = null; prev(null) }')
-    expect(sftp).toContain('const resolve = conflict.resolve; conflict.resolve = null; if (resolve) resolve(policy)')
-    expect(sftp).toContain('const resolve = conflict.resolve; conflict.resolve = null; if (resolve) resolve(null)')
+    expect(sftpTransfers).toContain('if (conflict.resolve) { const prev = conflict.resolve; conflict.resolve = null; prev(null) }')
+    expect(sftpTransfers).toMatch(/const resolve = conflict\.resolve\s+conflict\.resolve = null\s+if \(resolve\) resolve\(policy\)/)
+    expect(sftpTransfers).toMatch(/const resolve = conflict\.resolve\s+conflict\.resolve = null\s+if \(resolve\) resolve\(null\)/)
   })
 })
 
@@ -65,8 +66,8 @@ describe('M21/M23/M24 SftpView', () => {
     expect(body.indexOf('await loadHosts()')).toBeLessThan(body.indexOf('syncConnection()'))
   })
   it('cleanItem 有 cleaning 防抖标记且按钮禁用', () => {
-    expect(sftp).toContain('rec.cleaning = true')
-    expect(sftp).toContain('rec.cleaning = false')
+    expect(sftpTransfers).toContain('rec.cleaning = true')
+    expect(sftpTransfers).toContain('rec.cleaning = false')
     expect(read('./TransferQueue.vue')).toContain("(a === 'clean' && !!t.cleaning)")
   })
 })

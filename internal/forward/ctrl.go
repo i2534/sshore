@@ -3,14 +3,16 @@ package forward
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"sshore/internal/config"
+	"sshore/internal/event"
+	"sshore/internal/fsutil"
 	"sshore/internal/osutil"
+	"sshore/internal/sshconn"
 )
 
 // ErrStartCancelled 表示 Start 的 spawn 期间被并发 Stop/OnShutdown 取消，
@@ -31,22 +33,14 @@ const (
 // stableThreshold：连续在线满该时长才清零重连失败计数（防 flapping 风暴）。
 const stableThreshold = 60 * time.Second
 
-type Event struct {
-	SourceType string `json:"source_type"`
-	SourceID   string `json:"source_id"`
-	TS         string `json:"ts"`
-	Level      string `json:"level"`
-	Message    string `json:"message"`
-}
+type Event = event.Event
 
-type EmitFunc func(Event)
-
-var hostRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+type EmitFunc = event.EmitFunc
 
 // ValidateHost returns true if host is a safe SSH alias (anti-injection).
 // It forbids a leading '-', which would be parsed as an ssh option flag.
 func ValidateHost(host string) bool {
-	return hostRe.MatchString(host)
+	return sshconn.ValidateHost(host)
 }
 
 // BuildArgs returns the exec.Command argument array for a tunnel (spec §4.3).
@@ -125,14 +119,7 @@ type Ctrl struct {
 
 func NewCtrl(sp osutil.Spawner, emit EmitFunc, after func(time.Duration) <-chan struct{}) *Ctrl {
 	if after == nil {
-		after = func(d time.Duration) <-chan struct{} {
-			ch := make(chan struct{})
-			go func() {
-				time.Sleep(d)
-				close(ch)
-			}()
-			return ch
-		}
+		after = fsutil.After
 	}
 	return &Ctrl{spawner: sp, emit: emit, procs: map[string]*process{}, after: after}
 }
@@ -147,13 +134,6 @@ func (c *Ctrl) emitEvent(id, level, msg string) {
 			Message:    msg,
 		})
 	}
-}
-
-func levelFor(s State) string {
-	if s == StateError {
-		return "error"
-	}
-	return "info"
 }
 
 func (c *Ctrl) State(sourceID string) State {
@@ -545,10 +525,16 @@ func (c *Ctrl) Stop(sourceID string) error {
 		if err := p.proc.Signal(); err != nil {
 			_ = p.proc.Kill()
 		} else {
-			go func(proc *osutil.Process) {
-				<-time.After(5 * time.Second)
-				_ = proc.Kill()
-			}(p.proc)
+			proc := p.proc
+			go func() {
+				timer := time.NewTimer(5 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-proc.Done():
+				case <-timer.C:
+					_ = proc.Kill()
+				}
+			}()
 		}
 		// 清空句柄：退出由我们触发，watchExit 不得再改写状态
 		p.proc = nil
@@ -557,6 +543,27 @@ func (c *Ctrl) Stop(sourceID string) error {
 	p.mu.Unlock()
 	c.emitEvent(sourceID, "info", "stopped")
 	return nil
+}
+
+// Remove stops the tunnel (if running) and deletes its entry from c.procs so
+// deleted tunnels do not linger as stopped ghosts in States().
+func (c *Ctrl) Remove(sourceID string) {
+	c.mu.Lock()
+	entry, ok := c.procs[sourceID]
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	_ = c.Stop(sourceID)
+	c.mu.Lock()
+	if cur := c.procs[sourceID]; cur == entry {
+		entry.mu.Lock()
+		if entry.state == StateStopped && entry.proc == nil && entry.cancel == nil {
+			delete(c.procs, sourceID)
+		}
+		entry.mu.Unlock()
+	}
+	c.mu.Unlock()
 }
 
 // OnShutdown reaps all managed child processes. Called from Wails OnShutdown.
@@ -582,14 +589,7 @@ func (c *Ctrl) OnShutdown() {
 // backoffDelay 返回第 attempt 次（从 1 计）重试前的等待时长：
 // 1s 起倍增，30s 封顶（spec §3.2）。
 func backoffDelay(attempt int) time.Duration {
-	const max = 30 * time.Second
-	if attempt <= 0 {
-		return time.Second
-	}
-	if attempt >= 6 {
-		return max
-	}
-	return time.Second << uint(attempt-1)
+	return fsutil.BackoffDelay(attempt)
 }
 
 // classifyError maps a ssh/sftp outcome's stderr to a level-appropriate message.
@@ -599,11 +599,11 @@ func classifyError(out osutil.Outcome) string {
 		s = out.Stdout
 	}
 	switch {
-	case contains(s, "Address already in use"):
+	case strings.Contains(s, "Address already in use"):
 		return "port already in use"
-	case contains(s, "Permission denied"):
+	case strings.Contains(s, "Permission denied"):
 		return "authentication failed — configure key/agent auth for this host"
-	case contains(s, "Could not resolve hostname"):
+	case strings.Contains(s, "Could not resolve hostname"):
 		return "host not resolvable"
 	default:
 		if s == "" {
@@ -611,13 +611,4 @@ func classifyError(out osutil.Outcome) string {
 		}
 		return s
 	}
-}
-
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }

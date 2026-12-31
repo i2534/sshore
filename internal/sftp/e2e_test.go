@@ -496,7 +496,8 @@ func TestResumeE2E(t *testing.T) {
 	e2eSetRemoteMtime(t, g, host, src, newMT)
 
 	// 用旧 .part 发起续传：必须整份重传（mtime 指纹不符），结果 = 新源的完整下载。
-	freshA := filepath.Join(partBDir, "freshA.bin")
+	// 目标文件名必须与 partB 对应（partB.bin）：validatePartPathForTarget 拒绝跨目标 .part。
+	freshA := filepath.Join(partBDir, "partB.bin")
 	if err := g.Get(TransferRequest{ID: "t11-resume-b", Host: host, Remote: src, Local: freshA, Atomic: true,
 		Resume: true, PartPath: partB}, nil); err != nil {
 		t.Fatalf("同尺寸改写后的续传请求必须成功（整份重传）: %v", err)
@@ -893,11 +894,11 @@ func TestCloseAllCleansRegisteredPartsE2E(t *testing.T) {
 
 	// dial 计数：CleanupParts 的 AcquireList 必须真的重新起会话。
 	var dials atomic.Int32
-	origDial := g.pool.dial
-	g.pool.dial = func(h, u string) (*Session, error) {
+	origDialCtx := g.pool.dialCtx
+	g.pool.SetDialContext(func(ctx context.Context, h, u string) (*Session, error) {
 		dials.Add(1)
-		return origDial(h, u)
-	}
+		return origDialCtx(ctx, h, u)
+	})
 
 	// —— 登记项 1：取消一次在飞上传，留下远端 .part ——
 	big := filepath.Join(t.TempDir(), "big.bin")

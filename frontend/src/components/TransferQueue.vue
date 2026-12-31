@@ -3,6 +3,7 @@ import { computed, ref, watch, nextTick } from 'vue'
 import { statusClass, summarizeQueue, directionArrow,
   speedOf, etaOf, fmtSpeed, rowNote, rowProgressText, barModel, activeActions, failedActions,
   displayStatus, elapsedOf } from '../utils/queue'
+import { fmtSize } from '../utils/format'
 
 const props = defineProps({
   transfers: { type: Array, default: () => [] },
@@ -22,15 +23,6 @@ function line(t) {
   // 兼容历史记录（无 direction/src/dst）：只显示文件名，保持既有渲染不变。
   if (!t.direction && !t.src && !t.dst) return t.name
   return directionArrow(t.direction) + ' ' + (t.src || t.name) + ' → ' + (t.dst || '')
-}
-
-function fmtSize(bytes) {
-  if (!bytes) return '--'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let i = 0
-  let v = bytes
-  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
-  return v.toFixed(v >= 100 || i === 0 ? 0 : 1) + ' ' + units[i]
 }
 
 function fmtElapsed(t) {

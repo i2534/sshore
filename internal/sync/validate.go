@@ -7,7 +7,7 @@ import (
 	"unicode"
 
 	"sshore/internal/config"
-	"sshore/internal/forward"
+	"sshore/internal/sshconn"
 )
 
 // syncIDPattern 是同步规则 ID 的白名单：ID 会被拼进状态文件名 sync-<id>.json，
@@ -31,13 +31,13 @@ func ValidateSyncID(id string) error {
 // ValidateSyncRule 在创建/编辑时即拒绝坏规则（对齐 forward.ValidateTunnel 的做法），
 // 而不是拖到启动时才报错。
 //
-// 注意 host 的校验复用 forward.ValidateHost，其正则实际是
+// 注意 host 的校验复用 sshconn.ValidateHost，其正则实际是
 // ^[A-Za-z0-9][A-Za-z0-9._-]*$（不只是"禁止前导 -"）。
 func ValidateSyncRule(r config.SyncRule) error {
 	if err := ValidateSyncID(r.ID); err != nil {
 		return err
 	}
-	if !forward.ValidateHost(r.Host) {
+	if !sshconn.ValidateHost(r.Host) {
 		return fmt.Errorf("主机名不合法: %q", r.Host)
 	}
 	// User 会拼进 ssh -o User= 与 ControlPath：空表示用默认用户；非空时禁止

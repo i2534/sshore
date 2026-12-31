@@ -18,8 +18,13 @@ import { failureText, isInternalTempName, applyProgress, TRANSFER_PROGRESS_EVENT
 import { payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto } from '../utils/dnd'
 import { setSystemDropHandler } from '../utils/systemDrop'
 import { resolvePathInput, REMOTE_HOME } from '../utils/pathbar'
-import { resolveRemoteTarget } from '../utils/remotepath'
+import { resolveRemoteTarget, posixJoin, posixParentOf } from '../utils/remotepath'
 import { BOTTOM_TAB_DEBOUNCE_MS, shouldReplacePending, isTransferSummaryLog } from '../utils/bottomtab'
+import { useConfirmDialog } from '../composables/useConfirmDialog'
+import { useVerticalSplitter } from '../composables/useVerticalSplitter'
+import { useSftpConnection } from '../composables/useSftpConnection'
+import { useSftpTransfers } from '../composables/useSftpTransfers'
+import { useSftpOperations } from '../composables/useSftpOperations'
 
 export function makeSftpEnv({ App, EventsOn, hooks, win, doc, overrides = {} }) {
   const h = hooks || { mounted: [], unmounted: [], activated: [], deactivated: [] }
@@ -44,8 +49,10 @@ export function makeSftpEnv({ App, EventsOn, hooks, win, doc, overrides = {} }) 
     applyOutcome, applyCancelResult, applyBatchCancel, shouldDispatch, hasCancelled,
     pushTransfer, cancelPendingBatch, abortPendingForHost,
     payloadFor, payloadFromDragEvent, DRAG_MIME, pickDropPane, canDropInto,
-    setSystemDropHandler, resolvePathInput, REMOTE_HOME, resolveRemoteTarget,
+    setSystemDropHandler, resolvePathInput, REMOTE_HOME, resolveRemoteTarget, posixJoin, posixParentOf,
     BOTTOM_TAB_DEBOUNCE_MS, shouldReplacePending, isTransferSummaryLog,
+    // composables
+    useConfirmDialog, useVerticalSplitter, useSftpConnection, useSftpTransfers, useSftpOperations,
     // DOM 替身（showMenu 读 innerWidth/innerHeight；onFilesDropped 读 querySelector）
     window: win,
     document: doc,

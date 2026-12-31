@@ -59,6 +59,23 @@ func TestAcquireTransferSerializesToOne(t *testing.T) {
 	}
 }
 
+func TestAcquireTransferAllowsDifferentHostsConcurrently(t *testing.T) {
+	p, _ := newTestPool()
+	defer p.CloseAll()
+	a, err := p.AcquireTransfer(context.Background(), "h1", "u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Release(a, false)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	b, err := p.AcquireTransfer(ctx, "h2", "u")
+	if err != nil {
+		t.Fatalf("不同 host 应允许并发传输，got %v", err)
+	}
+	p.Release(b, false)
+}
+
 func TestAcquireListNeverQueuesAndCapsIdle(t *testing.T) {
 	p, dialed := newTestPool()
 	defer p.CloseAll()

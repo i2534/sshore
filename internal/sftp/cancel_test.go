@@ -153,7 +153,7 @@ func TestGoBackendCancelInflightDownloadClosesSessionAndRefundsOnce(t *testing.T
 
 	// 额度恰好在取消后被归还：len(queue) 必须是 1。任何「关了会话但没 Release」的取消
 	// 路径都会让这里变成 0，后续传输永久排队（Task 4 复现过的死锁类）。
-	if got := len(g.pool.queue); got != 1 {
+	if got := g.pool.queueLen("h"); got != 1 {
 		t.Fatalf("取消后必须恰好归还一次并发额度，queue 深度=%d want 1", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -375,7 +375,7 @@ func TestGoBackendCancelDoesNotRefundTokenWhileInFlight(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("AcquireTransfer 应因短超时失败（额度未被提前归还），got %v", err)
 	}
-	if got := len(g.pool.queue); got != 0 {
+	if got := g.pool.queueLen("h"); got != 0 {
 		t.Fatalf("Cancel 返回后额度不得已归还（原传输仍在飞），queue 深度=%d want 0", got)
 	}
 
@@ -389,7 +389,7 @@ func TestGoBackendCancelDoesNotRefundTokenWhileInFlight(t *testing.T) {
 		t.Fatal("取消后 10s 内 Get 仍未返回")
 	}
 	// 传输返回后额度才由 defer Release 归还，且恰好一次。
-	if got := len(g.pool.queue); got != 1 {
+	if got := g.pool.queueLen("h"); got != 1 {
 		t.Fatalf("传输返回后额度必须恰好归还一次，queue 深度=%d want 1", got)
 	}
 }

@@ -432,12 +432,16 @@ describe('applyProgress：事件按 id 落项', () => {
   })
 })
 
+const transfersJs = readFileSync(new URL('../composables/useSftpTransfers.js', import.meta.url), 'utf8')
+const opsJs = readFileSync(new URL('../composables/useSftpOperations.js', import.meta.url), 'utf8')
+const sftpCombined = sftpView + '\n' + transfersJs + '\n' + opsJs
+
 describe('生产路径互钉：SFC 必须消费 queue.js 的纯函数（评审 I1）', () => {
   it('SftpView 的终态与取消决策不在组件里内联', () => {
-    expect(sftpView).toContain('applyOutcome(rec')
-    expect(sftpView).toContain('applyCancelResult(rec')
-    expect(sftpView).toContain('applyBatchCancel(transfers.value, rec)')
-    expect(sftpView).toContain('shouldDispatch(rec)')
+    expect(sftpCombined).toContain('applyOutcome(rec')
+    expect(sftpCombined).toContain('applyCancelResult(rec')
+    expect(sftpCombined).toContain('applyBatchCancel(transfers.value, rec)')
+    expect(sftpCombined).toContain('shouldDispatch(rec)')
   })
   it('TransferQueue 的备注/进度/进度条都来自 queue.js 纯函数', () => {
     expect(transferQueue).toContain('rowNote(t)')
@@ -504,9 +508,9 @@ function assignmentsIn(file, source) {
 }
 
 describe('终态写入的结构性约束：status/partPath 只能在 queue.js 里被赋终态（e-weak）', () => {
-  it('SftpView.vue 的 status/partPath 赋值集合被白名单精确钉死', () => {
+  it('SftpView.vue + composables 的 status/partPath 赋值集合被白名单精确钉死', () => {
     const allow = SFC_ASSIGN_ALLOWLIST['SftpView.vue'].map((a) => a.text)
-    const actual = assignmentsIn('SftpView.vue', sftpView).map((a) => a.text)
+    const actual = assignmentsIn('SftpView.vue', sftpCombined).map((a) => a.text)
     // 精确多重集：多一个内联终态赋值（成功分支或失败分支）都会在这里断。
     expect(actual.sort()).toEqual(allow.sort())
   })

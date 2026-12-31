@@ -86,7 +86,6 @@
 
 html {
   background-color: var(--bg);
-  text-align: center;
   color: var(--text);
 }
 
@@ -107,7 +106,6 @@ body {
 
 #app {
   height: 100vh;
-  text-align: center;
 }
 
 button, input, select {
@@ -148,6 +146,17 @@ button:hover {
 button.active {
   background: var(--accent);
   border-color: var(--accent);
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+button.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 input:not([type="checkbox"]):not([type="radio"]), select {

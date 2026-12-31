@@ -6,6 +6,8 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 
 const src = readFileSync(new URL('./SftpView.vue', import.meta.url), 'utf8')
+const opsSrc = readFileSync(new URL('../composables/useSftpOperations.js', import.meta.url), 'utf8')
+const combinedSrc = src + '\n' + opsSrc
 const tpl = src.slice(src.indexOf('<ContextMenu'), src.indexOf('</ContextMenu>'))
 const doActionBody = () => src.match(/async function doAction\(name\)\s*\{([\s\S]*?)\n\}/)[1]
 
@@ -50,7 +52,7 @@ describe('SftpView 复制子菜单接线', () => {
   })
 
   it('COPY_ITEMS 三项文案与 key 逐字正确', () => {
-    const block = sliceBlock(src, 'const COPY_ITEMS = computed')
+    const block = sliceBlock(opsSrc, 'const COPY_ITEMS = computed')
     expect(block.length, 'COPY_ITEMS 切片为空（锚点或写法变了？）').toBeGreaterThan(50)
     for (const s of ["'copy-name'", "'copy-path'", "'copy-file'", "'文件名'", "'全路径'", "'文件'"]) {
       expect(block, `COPY_ITEMS 缺 ${s}`).toContain(s)
@@ -58,13 +60,13 @@ describe('SftpView 复制子菜单接线', () => {
   })
 
   it('Linux 分支不渲染「文件」：copy-file 只在能力为真时才 push', () => {
-    const block = sliceBlock(src, 'const COPY_ITEMS = computed')
+    const block = sliceBlock(opsSrc, 'const COPY_ITEMS = computed')
     expect(block).toContain('if (clipboardFileSupport.value)')
     expect(block.indexOf('clipboardFileSupport.value')).toBeLessThan(block.indexOf("'copy-file'"))
   })
 
   it('「文件」的置灰判据写在 script（模板切片内不得出现 connected.value）', () => {
-    const block = sliceBlock(src, 'const COPY_ITEMS = computed')
+    const block = sliceBlock(opsSrc, 'const COPY_ITEMS = computed')
     expect(block).toContain("menu.value.pane === 'remote' && !connected.value")
     expect(tpl).not.toMatch(/connected\.value/) // 既有 sftpMenuWiring 的红线
   })
@@ -87,9 +89,9 @@ describe('SftpView 复制子菜单接线', () => {
   })
 
   it('作用集合走 utils/copy 纯函数，不在 SftpView 里内联实现', () => {
-    expect(src).toContain("from '../utils/copy'")
+    expect(combinedSrc).toContain("from '../utils/copy'")
     expect(doActionBody()).toContain('copyTargetNames(')
-    expect(src).toContain('copyPayload(')
+    expect(combinedSrc).toContain('copyPayload(')
   })
 
   // 最终评审的 Critical：三个绑定被使用但从未 import ⇒ 运行期 ReferenceError

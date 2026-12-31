@@ -545,7 +545,7 @@ func TestGoBackendGetTreeCancelDuringScanAborts(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("10s 内未进入扫描检查点")
 	}
-	if got := len(g.pool.queue); got != 0 {
+	if got := g.pool.queueLen("h"); got != 0 {
 		t.Fatalf("扫描相必须仍占用并发额度，queue=%d want 0", got)
 	}
 	if !g.Cancel("t12-scan-get") {
@@ -572,7 +572,7 @@ func TestGoBackendGetTreeCancelDuringScanAborts(t *testing.T) {
 	if n := g.regSize(); n != 0 {
 		t.Fatalf("取消后注册表必须清空，got %d 条", n)
 	}
-	if got := len(g.pool.queue); got != 1 {
+	if got := g.pool.queueLen("h"); got != 1 {
 		t.Fatalf("取消后额度必须恰好归还一次（Cancel 绝不自己归还），queue=%d want 1", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -602,7 +602,7 @@ func TestGoBackendPutTreeCancelDuringScanAborts(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("10s 内未进入本地扫描检查点")
 	}
-	if got := len(g.pool.queue); got != 0 {
+	if got := g.pool.queueLen("h"); got != 0 {
 		t.Fatalf("扫描相必须仍占用并发额度，queue=%d want 0", got)
 	}
 	// 关键断言：登记必须早于本地枚举 —— 否则这里返回 false，用户的取消被静默吞掉。
@@ -628,7 +628,7 @@ func TestGoBackendPutTreeCancelDuringScanAborts(t *testing.T) {
 	if g.Cancel("t12-scan-put") {
 		t.Fatal("扫描相取消必须幂等：第二次返回 false")
 	}
-	if got := len(g.pool.queue); got != 1 {
+	if got := g.pool.queueLen("h"); got != 1 {
 		t.Fatalf("取消后额度必须恰好归还一次，queue=%d want 1", got)
 	}
 }
@@ -1281,7 +1281,7 @@ func TestGoBackendPutTreeCancelMidTransferKeepsPartAndStops(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("10s 内未写入首块（会话/协议卡死）")
 	}
-	if got := len(g.pool.queue); got != 0 {
+	if got := g.pool.queueLen("h"); got != 0 {
 		t.Fatalf("传输中必须仍占用并发额度，queue=%d want 0", got)
 	}
 	if !g.Cancel("t12-putcancel") {
@@ -1320,7 +1320,7 @@ func TestGoBackendPutTreeCancelMidTransferKeepsPartAndStops(t *testing.T) {
 	if n := g.regSize(); n != 0 {
 		t.Fatalf("取消后注册表必须清空，got %d 条", n)
 	}
-	if got := len(g.pool.queue); got != 1 {
+	if got := g.pool.queueLen("h"); got != 1 {
 		t.Fatalf("取消后额度必须恰好归还一次，queue=%d want 1", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
