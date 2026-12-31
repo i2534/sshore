@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 // TestNewRunnerRunsBinary 用跨平台 helper 子进程（helper_test.go）而不是 sh ——
@@ -427,5 +428,47 @@ func TestStartPipesStderrBufferIsBoundedAndKeepsTail(t *testing.T) {
 	}
 	if strings.Contains(got, "HEADMARK") {
 		t.Fatal("有界缓冲不应保留最早的字节（HEADMARK 出现说明保留了头部）")
+	}
+}
+
+func encodeUTF16LE(s string, bom bool) []byte {
+	u16 := utf16.Encode([]rune(s))
+	out := make([]byte, 0, len(u16)*2+2)
+	if bom {
+		out = append(out, 0xFF, 0xFE)
+	}
+	for _, v := range u16 {
+		out = append(out, byte(v), byte(v>>8))
+	}
+	return out
+}
+
+func TestLineSinkDecodesUTF16LEAndMixedUTF8(t *testing.T) {
+	var got []string
+	sink := &lineSink{cb: func(line string) { got = append(got, line) }}
+
+	const wslMsg = "wsl: 检测到 localhost 代理配置，但未镜像到 WSL。NAT 模式下的 WSL 不支持 localhost 代理。"
+	const utf8Msg = "debug1: Remote protocol version 2.0"
+	const bomMsg = "wsl: 带 BOM 尾行"
+
+	var stream []byte
+	stream = append(stream, encodeUTF16LE(wslMsg+"\r\n", false)...)
+	stream = append(stream, encodeUTF16LE(wslMsg+"\r\n", false)...)
+	stream = append(stream, []byte(utf8Msg+"\n")...)
+	stream = append(stream, encodeUTF16LE(bomMsg, true)...)
+
+	if _, err := sink.Write(stream); err != nil {
+		t.Fatal(err)
+	}
+	sink.Flush()
+
+	want := []string{wslMsg, wslMsg, utf8Msg, bomMsg}
+	if len(got) != len(want) {
+		t.Fatalf("行数不符: got %d (%q), want %d (%q)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 行不符:\n got %q\nwant %q", i, got[i], want[i])
+		}
 	}
 }

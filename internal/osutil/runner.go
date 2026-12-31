@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 type Outcome struct {
@@ -131,6 +132,42 @@ type lineSink struct {
 	dropping bool
 }
 
+// decodeLineBytes 把单行子进程输出字节解成字符串：
+// 正常 UTF-8/ASCII 零拷贝直返；遇到 Windows 子进程（如 wsl.exe）混入的 UTF-16LE 行时，
+// 兼容按 '\n' 切分后遗留的首字节 0x00 及 optional BOM，解码成可读中文。
+func decodeLineBytes(b []byte) string {
+	if bytes.IndexByte(b, 0) < 0 {
+		return strings.TrimSpace(string(b))
+	}
+	// 上一行 UTF-16LE 的 "\n\x00" 按 0x0a 切开后，下一行会多出前导 0x00。
+	if len(b) >= 2 && b[0] == 0 && b[1] != 0 {
+		b = b[1:]
+	}
+	if bytes.IndexByte(b, 0) < 0 {
+		return strings.TrimSpace(string(b))
+	}
+	if len(b) >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+		b = b[2:]
+	}
+	if len(b) >= 2 && len(b)%2 == 0 {
+		hasZeroHigh := false
+		for i := 1; i < len(b); i += 2 {
+			if b[i] == 0 {
+				hasZeroHigh = true
+				break
+			}
+		}
+		if hasZeroHigh {
+			u16 := make([]uint16, len(b)/2)
+			for i := range u16 {
+				u16[i] = uint16(b[2*i]) | uint16(b[2*i+1])<<8
+			}
+			return strings.TrimSpace(string(utf16.Decode(u16)))
+		}
+	}
+	return strings.TrimSpace(string(bytes.ReplaceAll(b, []byte{0}, nil)))
+}
+
 func (s *lineSink) Write(p []byte) (int, error) {
 	n := len(p)
 	s.mu.Lock()
@@ -160,7 +197,7 @@ func (s *lineSink) Write(p []byte) (int, error) {
 			s.buf = s.buf[:0]
 			continue
 		}
-		line := strings.TrimSpace(string(s.buf))
+		line := decodeLineBytes(s.buf)
 		s.buf = s.buf[:0]
 		if line != "" && s.cb != nil {
 			s.cb(line)
@@ -181,7 +218,7 @@ func (s *lineSink) Flush() {
 	if len(s.buf) == 0 {
 		return
 	}
-	line := strings.TrimSpace(string(s.buf))
+	line := decodeLineBytes(s.buf)
 	s.buf = s.buf[:0]
 	if line != "" && s.cb != nil {
 		s.cb(line)

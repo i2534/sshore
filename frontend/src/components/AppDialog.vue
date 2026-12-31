@@ -44,7 +44,7 @@ function onOverlayKeydown(ev) {
 function confirm(ev) {
   if (isImeCommit(ev)) return // 中文输入法确认候选的 Enter 不得提交（WebKit 在 compositionend 后仍补发 keyup）
   if (props.mode === 'prompt' && !value.value.trim()) return
-  emit('ok', value.value)
+  emit('ok', props.mode === 'prompt' ? value.value : true)
 }
 </script>
 

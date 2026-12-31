@@ -39,7 +39,8 @@ export function useConfirmDialog() {
   }
 
   function onDialogOk(value = true) {
-    settle(value)
+    // confirm 模式下只关心用户确认，防呆避免空串等 falsy 载荷静默中止操作
+    settle(dialog.value.mode === 'prompt' ? value : true)
   }
 
   function onDialogCancel() {
